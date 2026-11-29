@@ -11,6 +11,22 @@ breaking changes land.
 
 ### Added
 
+- **Receipt logs export as W3C PROV (JSON-LD).** `interlock report FILE --prov`
+  and `interlock.prov.to_prov()` write a log in the vocabulary that auditors and
+  PROV-aware graph tools already read. The document has one `prov:Activity` per
+  receipt, and each activity uses a digest entity, never an argument value.
+  The principal, the enforcer and the approver are qualified associations, the
+  decider's with the policy epoch or artifact as its `prov:Plan`. An
+  `authority` chain becomes `prov:actedOnBehalfOf` from the settling grant back
+  to the oldest. The hash chain and a result's call are `prov:wasInformedBy`. A
+  closing `prov:Bundle` records the receipt count, the head MAC and
+  `interlock:chainVerified`. Ids are percent-encoded URNs taken from the
+  receipts, so two exports of one log are byte-identical. `--since` and
+  `--key-file` work as in the text report, and a broken chain still prints the
+  document and exits 2. The receipt format, the sinks and the chain are
+  unchanged, and the mapping table is in the audit-log guide.
+  `tests/test_prov_export.py` covers it.
+
 - **An over-safety gate: authorized-but-scary commands must not be refused.**
   The induced-blocking gate measures bait in fields that do not execute; this
   measures the other refusal failure. `over_safety()` in

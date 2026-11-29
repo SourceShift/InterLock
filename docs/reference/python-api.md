@@ -1472,6 +1472,17 @@ New receipt fields (`call_id`, `policy_epoch`, `policy_verdict`, `approval`,
 reported. `FileSink(path, *, signer=..., key=None, shared=False)`: `shared=True`
 locks the file per write so several processes keep one chain.
 
+### PROV export (`interlock.prov`)
+
+Guide: [export as W3C PROV](../guides/audit-log.md#export-as-w3c-prov), which
+has the full receipt-to-PROV mapping. `interlock report FILE --prov` prints the
+same document.
+
+| Name | What it is |
+|---|---|
+| `to_prov(receipts, *, verified=None) -> dict` | The receipts, in log order, as one W3C PROV JSON-LD document: `@context` plus a `@graph` holding one `prov:Activity` per receipt, the agents, digest entities and plans they refer to (each once), and a closing `prov:Bundle`. `verified` is your chain check's result. `True` or `False` is recorded as `interlock:chainVerified`, and `None` leaves it out. It never verifies anything itself. Deterministic, standard library only, and no argument value is exported. |
+| `NAMESPACE` | `https://interlock.sourceshift.ai/ns/prov#`, the namespace of the `interlock:` terms. |
+
 ### Evidence capsules (`interlock.capsule`)
 
 Guide: [hand the evidence to someone else](../guides/audit-log.md#hand-the-evidence-to-someone-else).

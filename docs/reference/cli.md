@@ -70,17 +70,26 @@ interlock report audit.jsonl --key-file audit.key
 interlock report audit.jsonl --since 24h --monitor     # "would have blocked"
 interlock report audit.jsonl --containment             # post-exposure only
 interlock report audit.jsonl --json
+interlock report audit.jsonl --prov --key-file audit.key > run.jsonld
 ```
 
 The chain is verified first when --key-file is given; the report always says
 whether it was. Receipts hold argument digests, never values.
 
-Exit codes: 0 ok, 2 the chain is broken, 3 the log could not be read,
-4 an exposed span ran calls no rule stopped (only with --fail-on-open).
+--prov prints the log as one W3C PROV JSON-LD document instead of a report. It
+honours --since and --key-file, and records the chain check as
+interlock:chainVerified. It cannot be combined with the report's own views
+(--json, --monitor, --containment, --exposure, --fail-on-open); --top does not
+apply to it.
+
+Exit codes: 0 ok, 2 the chain is broken (a --prov document is still printed),
+3 the log could not be read, 4 an exposed span ran calls no rule stopped (only
+with --fail-on-open), 64 an invalid --since value or flag combination (a flag
+argparse itself rejects exits 2).
 
 ```text
 usage: interlock report [-h] [--since DURATION] [--monitor] [--containment] [--exposure POLICY_ID]
-                        [--fail-on-open] [--top N] [--key-file FILE] [--json]
+                        [--fail-on-open] [--top N] [--key-file FILE] [--json] [--prov]
                         file
   file                       a receipt log written by FileSink
   --since                    only receipts newer than this: 30m, 24h, 7d (default: all)
@@ -91,6 +100,7 @@ usage: interlock report [-h] [--since DURATION] [--monitor] [--containment] [--e
   --top                      rows per table
   --key-file                 the MAC key, to verify the chain
   --json                     machine-readable output
+  --prov                     print the log as one W3C PROV JSON-LD document
 ```
 
 ## `interlock hook`

@@ -492,6 +492,86 @@ exports `policy_id="unattributed"`, and a call with no open `span()` exports
 `span_id` as the receipt's `call_id`, so the record still correlates with the
 local chain.
 
+## Export as W3C PROV
+
+A receipt log is already a provenance record. Each receipt says which activity
+ran (a decided tool call) and what it used (an argument or result digest). It
+also names the agents involved: the principal that asked, the enforcer that
+decided, the approver or grant that allowed it, and the delegation chain behind
+that grant. It says which plan decided (the policy epoch or artifact) and which
+receipt came before it. `--prov` writes the log in the
+[W3C PROV](https://www.w3.org/TR/prov-o/) vocabulary as one JSON-LD document.
+Any PROV-aware graph tool can load it without a custom parser:
+
+```bash
+interlock report audit.jsonl --prov --key-file audit.key > run.jsonld
+interlock report audit.jsonl --prov --since 24h            # the last day only
+```
+
+It prints the document and nothing else. With `--key-file` the whole chain is
+verified first, and the result is recorded on the export as
+`interlock:chainVerified`:
+
+- `true`: the chain verified with the key.
+- `false`: the chain is broken, or a line in the log is not a receipt. A line
+  that isn't a receipt counts as a break with or without the key.
+- omitted: no key was given, so the chain was not checked.
+
+The exit codes are the text report's. 0 means ok. 2 means the chain is broken,
+and the document is still printed so the break can be loaded and inspected. 3
+means the log could not be read, and nothing is printed. `--prov` with one of
+the report's own views (`--json`, `--monitor`, `--containment`, `--exposure`,
+`--fail-on-open`) is a usage error (64); `--top` does not apply to it. `--since` limits which receipts are
+exported, not which are verified, so a windowed export of an intact log still
+reads `true`.
+
+The same export from Python, with the chain result passed in when you have one:
+
+```python
+from interlock.prov import to_prov
+from interlock.report import read_receipts
+
+receipts, bad_lines = read_receipts("audit.jsonl")
+document = to_prov(receipts)                    # or to_prov(receipts, verified=True)
+```
+
+The mapping, with `prov` = `http://www.w3.org/ns/prov#` and `interlock` =
+`https://interlock.sourceshift.ai/ns/prov#`:
+
+| Receipt | PROV |
+|---|---|
+| one receipt | a `prov:Activity`, `@id` `urn:interlock:receipt:<mac>`. A receipt with no MAC gets `urn:interlock:receipt:sha256:<hex>`, the SHA-256 of its canonical body (the bytes a MAC would cover). It carries `interlock:action`, `interlock:phase`, `interlock:verdict`, `interlock:reason`, `interlock:policyId`, `interlock:observed`, `interlock:outcome`, `interlock:span` (`span_id`), `interlock:callId`, `interlock:masked` and `interlock:remediation`, each only when set |
+| `ts`, `ts + elapsed_us` | `prov:startedAtTime`, `prov:endedAtTime`, as UTC `xsd:dateTime`. With no `elapsed_us` there is no `prov:endedAtTime` |
+| `args_digest` | `prov:used` → a `prov:Entity` `urn:interlock:digest:<args_digest>`, also typed `interlock:ToolArguments` (call phase) or `interlock:ToolResult` (result phase). Other phases' digests are a plain `prov:Entity`. The entity is the digest and nothing else |
+| `principal` | `prov:wasAssociatedWith` → a `prov:SoftwareAgent` `urn:interlock:principal:<principal>`, through a `prov:qualifiedAssociation` with `prov:hadRole` `interlock:requester` |
+| `enforcer`, `policy_artifact` / `policy_epoch` | a second qualified association whenever either is set: agent `urn:interlock:enforcer:<enforcer>` (a `prov:SoftwareAgent`), role `interlock:decider`, and `prov:hadPlan` → a `prov:Plan` `urn:interlock:policy:<policy_artifact, else policy_epoch>`. Only outcome receipts name an `enforcer`; a call or result decision is the policy engine's, so its decider is `urn:interlock:enforcer:policy` |
+| `approval` | a third qualified association: a `prov:Agent` `urn:interlock:approval:<approval>`, role `interlock:approver` |
+| `authority` (`cloud:a<cloud:b`) | one `prov:Agent` per link, `urn:interlock:approval:<link>`, so a grant that settles one call and authorises another is one node. The chain is oldest first, so the approval agent `prov:actedOnBehalfOf` the last link, `cloud:b`. Each link acted on behalf of the one before it, ending at the oldest, `cloud:a` |
+| `prev` (not 64 zeros) | `prov:wasInformedBy` → the previous receipt's activity. A `--since` export still names the receipt before its window, by id |
+| same `call_id`, result after call | the result activity is also `prov:wasInformedBy` the call activity. A `--since` window that starts between a call and its result drops this link (the `prev` link above still names the receipt before the window) |
+| the export itself | the last node: a `prov:Bundle` `urn:interlock:export:<head mac>`, with `interlock:receiptCount`, `interlock:head` (the last receipt's MAC) and `interlock:chainVerified`. An empty export is `urn:interlock:export:empty` |
+
+Agent, entity and plan nodes appear once each, however many receipts refer to
+them. Every character in an id segment that RFC 3986 does not count as
+unreserved is percent-encoded, so `acme/agent 42` becomes
+`urn:interlock:principal:acme%2Fagent%2042` and `cloud:g-review` becomes
+`urn:interlock:approval:cloud%3Ag-review`. Nodes come out in log order, each
+activity before the agents, entities and plans it introduces, and every id
+comes from the receipt itself. Two exports of the same log are therefore
+byte-identical. `interlock:masked` is an `{entity: count}` object, typed
+`@json`, and the context declares that term only when some receipt carries a
+mask count: such an export needs a JSON-LD 1.1 processor, any other export reads
+with a 1.0 processor too.
+
+The export holds no argument or result values, because the receipts never held
+any: entities are digests, and you can check one against arguments you hold
+with `digest_args` as shown above. `attributed_to`, `policy_verdict`, `tokens`,
+`scope_document`, `catalog` and `coverage_gap` stay in the log and are not
+exported. `interlock:reason` and `interlock:remediation` are copied as written,
+so the warning about values in reasons applies here too. An unsigned
+receipt's id covers every field, `ts` and `prev` included, so two unsigned
+receipts share an id only if they are identical.
+
 ## Limits
 
 - **A cut tail needs a recorded head.** Deleting the last receipts leaves a
@@ -510,6 +590,6 @@ local chain.
 ## Next
 
 - [Production checklist](production.md): where receipts fit in a rollout
-- [Python API reference](../reference/python-api.md): `FileSink`, `InMemorySink`, `OtlpSink`, `Receipt`
+- [Python API reference](../reference/python-api.md): `FileSink`, `InMemorySink`, `OtlpSink`, `Receipt`, `to_prov`
 - [Sidecar reference](../reference/sidecar.md): `--receipts` and `--key-file`
 - [Security model](../security-model.md)
