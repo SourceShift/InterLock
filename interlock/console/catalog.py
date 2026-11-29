@@ -152,9 +152,9 @@ CATEGORIES: List[Tuple[str, str, List[str]]] = [
 #: Scoping the action-name scan cannot see: conventions on the arguments, and
 #: modules whose factories are scoped differently from one another.
 SCOPE_NOTES: Dict[str, str] = {
-    "data_egress": "egress verbs (`http_post`, `fetch`, `send_email`, +17 more); "
-                   "`sensitive_path_guard`: read verbs (`read_file`, `cat`, `open`, +15 more). "
-                   "Configurable",
+    "data_egress": "the `egress.network` class (`http_post`, `fetch`, `send_email`, ...; "
+                   "bare `send` and `request` aside); `sensitive_path_guard`: the "
+                   "`read.file` class (`read_file`, `cat`, `open`, ...). Configurable",
     "mcp_tool_pinning": "calls to the tools you pinned; reads `args[\"__schema__\"]` "
                         "and blocks when it is missing",
     "mcp_trust_registry": "every call; origin from `args[\"__origin__\"]` or a dotted "

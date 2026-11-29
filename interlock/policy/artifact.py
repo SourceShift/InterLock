@@ -260,6 +260,10 @@ def build_documents_engine(documents: Any) -> Optional[Any]:
     forward-compatibility valve for a *file* an operator edited; inside a
     signed artifact it means the plane signed a rule set the host does not
     enforce, which is exactly the silent-drop this module must never allow.
+
+    A document's ``"vocabulary"`` refuses the load for the same reason: only
+    the rules are carried into this engine, so the mapping would be dropped
+    and a rule on a class it fills would never fire.
     """
     from .declarative import load_policy
 
@@ -270,6 +274,12 @@ def build_documents_engine(documents: Any) -> Optional[Any]:
         if not isinstance(document, Mapping):
             raise ArtifactError(
                 "invalid_documents", "document {} must be an object".format(index)
+            )
+        if "vocabulary" in document:
+            raise ArtifactError(
+                "invalid_documents",
+                "document {} declares a 'vocabulary', which a signed artifact "
+                "does not carry".format(index),
             )
         declared = document.get("rules")
         if declared is None:

@@ -23,6 +23,12 @@ code. A condition is one of:
 
 - ``{"all": [...]}``, ``{"any": [...]}``, ``{"not": {...}}``
 - ``{"action": NAME | [NAMES] | {"glob": PATTERN}}``
+- ``{"class": CLASS | [CLASSES]}`` - the action belongs to any of these
+  classes of the action vocabulary (see :mod:`interlock.vocabulary`), or to a
+  class inside one: ``"egress.network"`` matches ``send_email``,
+  ``gmail.sendMessage`` and ``http_post`` alike. ``"unclassified"`` matches an
+  action no vocabulary layer names. An unknown class is an error naming the
+  closest one
 - ``{"field": F, OP: VALUE}`` where F is an event field (``action``,
   ``principal``, ``phase``, ``span_id``, ``parent_principal``, ``call_id``)
 - ``{"arg": NAME, OP: VALUE}`` - a tool argument; ``a.b`` reaches into a
@@ -47,13 +53,43 @@ code. A condition is one of:
   (a value a guarded call produced from it, such as a summary of a fetched
   page); without it ``tool:fetch_url`` does not match ``derived:tool:fetch_url``.
 
-A rule's ``"on"`` key (an action name, a list, or ``{"glob": ...}``) limits it
-to those actions; it is how a catalogued detector, which scans every string
-argument, is pointed at the shell tool only.
+A rule's ``"on"`` key (an action name, a list, ``{"glob": ...}`` or
+``{"class": ...}``) limits it to those actions; it is how a catalogued
+detector, which scans every string argument, is pointed at the shell tool only.
 
 and OP is one of ``eq ne in not_in gt ge lt le contains startswith endswith
 matches glob exists``. Lookups only index dicts and lists; nothing reaches an
 attribute, so a hostile file cannot walk from an event into the interpreter.
+
+**The vocabulary.** A policy maps its own tool names into the built-in classes
+with a top-level ``"vocabulary"`` section, ``{ACTION: CLASS | [CLASSES]}``;
+keys are canonicalised like every action name. The egress detectors the
+policy runs and its every ``class`` condition then see the operator's tools
+too::
+
+    "vocabulary": {"acme_mailer": "egress.network.message",
+                   "crm_push": ["egress.network.http", "write.file"]}
+
+A file it ``"extends"`` may declare one as well; the maps are unioned, parent
+first. The map belongs to the engine the documents compile into
+(:attr:`DeclarativeEngine.vocabulary`): it is in force while that engine
+evaluates, and only then, so :func:`load_policy` - which linters, compiles,
+previews and replays call to inspect a document - never reclassifies a tool
+for another engine or the process. :func:`load_policy_file`, the running
+policy, also publishes it as the vocabulary's process-wide policy layer on
+every successful load and reload, so a rule built outside the engine sees it;
+a load that fails leaves the previous layer in force, and
+:func:`check_policy_file` (and so the linter) validates the map without
+publishing it. A signed artifact does not carry a ``"vocabulary"`` and refuses
+a document that declares one. The starter rule for tools nobody has classified
+yet::
+
+    {"id": "unclassified-escalate", "verdict": "escalate",
+     "reason": "no class for this tool", "when": {"class": "unclassified"}}
+
+asks for approval before any action no layer names - a new tool, a typo'd
+name, a tool an MCP server just added - and stays quiet for every classified
+one.
 
 **Guardrails** (learned the hard way by tools that ship rules as data):
 
@@ -72,9 +108,10 @@ attribute, so a hostile file cannot walk from an event into the interpreter.
   add blocking or escalating rules and may widen lists a base rule names in
   ``"widenable"``; it may not disable, replace or relax anything, may not
   rewrite (no ``"set"`` or ``"modify"`` and no detector rules, whose verdicts
-  are not known at load time), and may not redefine or persist a tool schema.
-  It is ignored until trusted by content hash (see
-  :mod:`interlock.policy.trust`).
+  are not known at load time), may not redefine or persist a tool schema, and
+  may not declare a ``"vocabulary"``: classifying a tool takes it out of
+  ``unclassified``, which could silence an escalation. It is ignored until
+  trusted by content hash (see :mod:`interlock.policy.trust`).
 
 The combining logic is the engine's and is not configurable: a BLOCK wins, an
 ESCALATE waits for no-block, rewrites compose.
@@ -97,6 +134,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from .. import vocabulary
 from ..actions import canonical_action, canonical_actions, command_values
 from ..enforce import MAX_REMEDIATION, Decision, Verdict
 from ..event import SensorEvent
@@ -132,7 +170,7 @@ _RULE_KEYS = frozenset(
      "remediation"}
 )
 _DOC_KEYS = frozenset({"version", "name", "description", "extends", "rules", "disable", "tools",
-                       "channel", "license", "provenance"})
+                       "channel", "license", "provenance", "vocabulary"})
 _OVERLAY_KEYS = frozenset({"version", "name", "description", "rules", "widen", "tools"})
 
 #: Longest regex a ``matches`` condition may use, and the longest string it scans.
@@ -246,7 +284,8 @@ class DeclarativeEngine(PolicyEngine):
                  overlays: Sequence[Tuple[str, str]] = (),
                  loader: Optional[Callable[[], "DeclarativeEngine"]] = None,
                  watch: Optional[float] = None, files: Sequence[str] = (),
-                 shadow_rules: Sequence[Rule] = ()) -> None:
+                 shadow_rules: Sequence[Rule] = (),
+                 vocabulary_layer: Optional[Mapping[str, Any]] = None) -> None:
         super().__init__(list(rules))
         #: Rules installed through ``add_rule``. They are part of the running
         #: policy, not of a document, so a reload re-appends them after the
@@ -263,6 +302,7 @@ class DeclarativeEngine(PolicyEngine):
         self._stamps = _stamps(self._files)
         self._checked = time.monotonic()
         self._content_epoch = _content_epoch(self.documents)
+        self._set_vocabulary(vocabulary_layer)
         # Shadow rules (``"mode": "shadow"``, set by the mesh subscriber for a
         # rule inside its monitor window) are evaluated after the real decision
         # and never change it. What they would have decided is logged, counted
@@ -290,6 +330,12 @@ class DeclarativeEngine(PolicyEngine):
         from . import native as native_policy
 
         self._native_plan = native_policy.build(self) if native_policy.enabled() else None
+
+    def _set_vocabulary(self, layer: Optional[Mapping[str, Any]]) -> None:
+        #: The documents' ``"vocabulary"``, canonical action -> classes ({} for
+        #: none). In force while this engine evaluates, and only then.
+        self.vocabulary: Dict[str, FrozenSet[str]] = dict(vocabulary.compile_layer(layer)) if layer else {}
+        self._vocabulary_index = vocabulary.closed(self.vocabulary)
 
     @property
     def epoch(self) -> str:  # type: ignore[override]
@@ -322,6 +368,8 @@ class DeclarativeEngine(PolicyEngine):
         self.locked = fresh.locked
         self.overlays = fresh.overlays
         self._content_epoch = fresh._content_epoch
+        self.vocabulary = fresh.vocabulary
+        self._vocabulary_index = fresh._vocabulary_index
         self._files = list(fresh._files) or self._files
         self._stamps = _stamps(self._files)
         self.reload_at = fresh.reload_at
@@ -338,7 +386,6 @@ class DeclarativeEngine(PolicyEngine):
         return [_rule_label(rule) for rule in self._shadow]
 
     def evaluate(self, event: SensorEvent) -> Decision:
-        from ..shell.intents import memoized_analysis
         if self._watch is not None:
             now = time.monotonic()
             if now - self._checked >= self._watch:
@@ -346,6 +393,18 @@ class DeclarativeEngine(PolicyEngine):
                 due = self.reload_at is not None and time.time() >= self.reload_at
                 if due or _stamps(self._files) != self._stamps:
                     self.reload()
+        # This policy's vocabulary is the engine layer for this evaluation, and
+        # replaces any outer one: the policy evaluating is the one whose map
+        # counts. Entered after the reload check, so a reload's map applies to
+        # the event that triggered it.
+        token = vocabulary._enter(self._vocabulary_index)
+        try:
+            return self._evaluate(event)
+        finally:
+            vocabulary._exit(token)
+
+    def _evaluate(self, event: SensorEvent) -> Decision:
+        from ..shell.intents import memoized_analysis
         if self._native_plan is not None:
             from . import native as native_policy
 
@@ -445,12 +504,30 @@ def load_policy(doc: Mapping[str, Any], *, source: str = "<policy>",
     so an overlay's schema cannot poison the next load (and neither can a base
     document's, which is what makes two loads of the same base identical). The
     module lock serialises concurrent loads over that map.
+
+    A ``"vocabulary"`` does not outlive the load either. It is validated and
+    kept on the engine (:attr:`DeclarativeEngine.vocabulary`), which puts it in
+    force while it evaluates, so the policy's own rules classify its tools; the
+    process-wide policy layer is not touched. A linter, a compile, a replay or
+    a parity check can load any document without reclassifying a tool for
+    anyone else. :func:`load_policy_file` - the running policy - also publishes
+    it process-wide.
     """
+    return _load_policy(doc, source=source, overlays=overlays, base_dir=base_dir,
+                        publish=False)
+
+
+def _load_policy(doc: Mapping[str, Any], *, source: str,
+                 overlays: Sequence[Tuple[str, Mapping[str, Any]]],
+                 base_dir: Optional[str], publish: bool) -> DeclarativeEngine:
+    """:func:`load_policy`; *publish* also makes the documents' vocabulary (or
+    the lack of one) the process-wide policy layer once the load succeeds."""
     with _tool_schemas_lock:
         saved_tools = dict(TOOL_SCHEMAS)
         try:
             documents, rules, quarantined, locked = _compile_with_extends(
                 doc, source, base_dir, depth=0)
+            declared = _policy_vocabulary(documents)
             applied: List[Tuple[str, str]] = []
             for name, overlay in overlays:
                 try:
@@ -464,8 +541,14 @@ def load_policy(doc: Mapping[str, Any], *, source: str = "<policy>",
                 applied.append((name, "applied"))
             compiled = [r.rule for r in rules if not r.shadow]
             shadow = [r.rule for r in rules if r.shadow]
-            return DeclarativeEngine(compiled, documents=documents, quarantined=quarantined,
-                                     locked=locked, overlays=applied, shadow_rules=shadow)
+            engine = DeclarativeEngine(compiled, documents=documents, quarantined=quarantined,
+                                       locked=locked, overlays=applied, shadow_rules=shadow,
+                                       vocabulary_layer=declared)
+            # Last, once nothing can fail: a load that raised above leaves the
+            # previous policy layer in force.
+            if publish:
+                vocabulary.replace_policy_layer(declared)
+            return engine
         finally:
             TOOL_SCHEMAS.clear()
             TOOL_SCHEMAS.update(saved_tools)
@@ -478,7 +561,20 @@ def load_policy_file(path: str, *, overlays: Sequence[str] = (), trust: Any = No
     ``trust`` is an :class:`interlock.policy.trust.TrustStore`; with none, no
     overlay is applied. ``watch`` (seconds) re-checks the files at most that
     often on evaluation and hot-reloads a changed, valid policy.
+
+    The file is the running policy, so its ``"vocabulary"`` - or the lack of
+    one - also replaces the vocabulary's process-wide policy layer on every
+    successful load and reload, for rules that run outside this engine; a
+    reload that fails keeps the previous layer with the previous rules.
+    (:func:`check_policy_file`, which only inspects a file, does not publish.)
     """
+    return _load_policy_file(path, overlays=overlays, trust=trust, watch=watch,
+                             publish=True)
+
+
+def _load_policy_file(path: str, *, overlays: Sequence[str], trust: Any,
+                      watch: Optional[float], publish: bool) -> DeclarativeEngine:
+    """:func:`load_policy_file`; *publish* as for :func:`_load_policy`."""
     path = os.path.abspath(path)
 
     def build() -> DeclarativeEngine:
@@ -493,8 +589,8 @@ def load_policy_file(path: str, *, overlays: Sequence[str] = (), trust: Any = No
                 _record_overlay(overlay_path, status)
                 continue
             accepted.append((overlay_path, overlay_doc))
-        engine = load_policy(doc, source=path, overlays=accepted,
-                             base_dir=os.path.dirname(path))
+        engine = _load_policy(doc, source=path, overlays=accepted,
+                              base_dir=os.path.dirname(path), publish=publish)
         for name, status in engine.overlays:
             _record_overlay(name, status)
         engine.overlays = notes + engine.overlays
@@ -628,6 +724,23 @@ def _compile_with_extends(doc: Mapping[str, Any], source: str, base_dir: Optiona
     return documents, rules, quarantined, locked
 
 
+def _policy_vocabulary(documents: Sequence[Mapping[str, Any]]) -> Optional[Dict[str, FrozenSet[str]]]:
+    """The union of every document's ``"vocabulary"``, parent first; None when
+    no document declares one. A malformed map fails the whole load."""
+    merged: Optional[Dict[str, FrozenSet[str]]] = None
+    for document in documents:
+        if "vocabulary" not in document:
+            continue
+        try:
+            layer = vocabulary.compile_layer(document["vocabulary"])
+        except ValueError as exc:
+            raise PolicyError(str(exc), str(document.get("source", "<policy>"))) from None
+        merged = dict(merged or {})
+        for action, classes in layer.items():
+            merged[action] = merged.get(action, frozenset()) | classes
+    return merged
+
+
 def _resolve_extends(parent: Any, source: str, base_dir: Optional[str]) -> Tuple[Mapping[str, Any], str, Optional[str]]:
     if not isinstance(parent, str) or not parent:
         raise PolicyError("'extends' must be a policy name or path", source)
@@ -718,6 +831,11 @@ def _compile_overlay(overlay: Mapping[str, Any], name: str,
                      base: List[_Compiled]) -> Tuple[List[_Compiled], List[_Compiled]]:
     """Return (overlay rules, base rules with widened lists). Raises on anything
     an overlay may not do."""
+    if "vocabulary" in overlay:
+        raise PolicyError(
+            "an overlay may not declare 'vocabulary': classifying a tool takes it out "
+            "of 'unclassified', which could silence an escalation, and an overlay may "
+            "only tighten; map tools in the base policy", name)
     _check_keys(overlay, _OVERLAY_KEYS, name, "overlay")
     with _tool_schemas_lock:
         # A new action an overlay declares is visible while its own rules
@@ -836,8 +954,13 @@ def _compile_rule(raw: Any, where: str) -> _Compiled:
     if origin is not None and origin not in RULE_ORIGINS:
         raise PolicyError("'origin' must be one of {}".format(", ".join(sorted(RULE_ORIGINS))), where)
     _check_license(raw.get("license"), where)
-    scope = _action_condition(raw["on"], where + " on") if "on" in raw else None
-    scope_names = _actions_in([{"action": raw["on"]}]) if "on" in raw else None
+    if isinstance(raw.get("on"), dict) and "class" in raw["on"]:
+        _check_keys(raw["on"], frozenset({"class"}), where + " on", "'on'")
+        scope: Optional[Condition] = _class_condition(raw["on"]["class"], where + " on")
+        scope_names = None
+    else:
+        scope = _action_condition(raw["on"], where + " on") if "on" in raw else None
+        scope_names = _actions_in([{"action": raw["on"]}]) if "on" in raw else None
     if "detector" in raw:
         for key in ("when", "verdict", "set"):
             if key in raw:
@@ -1087,6 +1210,9 @@ def _compile_condition(raw: Any, where: str, actions: Optional[FrozenSet[str]]) 
     if "action" in raw and "field" not in raw and "arg" not in raw:
         _check_keys(raw, frozenset({"action"}), where, "condition")
         return _action_condition(raw["action"], where)
+    if "class" in raw:
+        _check_keys(raw, frozenset({"class"}), where, "condition")
+        return _class_condition(raw["class"], where)
     if "intent" in raw:
         _check_keys(raw, frozenset({"intent", "arg"}), where, "condition")
         return _intent_condition(raw["intent"], raw.get("arg"), where, actions)
@@ -1102,7 +1228,7 @@ def _compile_condition(raw: Any, where: str, actions: Optional[FrozenSet[str]]) 
         return _flow_condition(raw["flow"], where, actions)
     if "field" in raw or "arg" in raw:
         return _test_condition(raw, where, actions)
-    raise PolicyError("unknown condition; use all/any/not/action/field/arg/"
+    raise PolicyError("unknown condition; use all/any/not/action/class/field/arg/"
                       "intent/sql/a2a/flow", where)
 
 
@@ -1155,6 +1281,23 @@ def _action_condition(value: Any, where: str) -> Condition:
         pattern = value["glob"]
         return lambda event: Hit() if fnmatch.fnmatchcase(event.action, pattern) else False
     raise PolicyError("'action' must be a name, a list of names, or {\"glob\": ...}", where)
+
+
+def _class_condition(value: Any, where: str) -> Condition:
+    # The class ids are checked now; membership is asked at evaluate time, so
+    # a tool registered or mapped after the load is judged by the same rule.
+    if isinstance(value, str):
+        wanted: Tuple[str, ...] = (value,)
+    elif isinstance(value, list) and value and all(isinstance(v, str) for v in value):
+        wanted = tuple(value)
+    else:
+        raise PolicyError("'class' must be a class id or a non-empty list of class ids", where)
+    for cls in wanted:
+        try:
+            vocabulary.check_class(cls)
+        except ValueError as exc:
+            raise PolicyError(str(exc), where) from None
+    return lambda event: Hit() if vocabulary.in_class(event.action, *wanted) else False
 
 
 def _check_arg_name(name: str, where: str, actions: Optional[FrozenSet[str]]) -> None:
@@ -1518,8 +1661,13 @@ def _hashable_in(value: Any, values: List[Any]) -> bool:
 
 def check_policy_file(path: str, *, overlays: Sequence[str] = (), trust: Any = None) -> Dict[str, Any]:
     """Load a policy for inspection: rule ids, locked ids, quarantined rules,
-    overlay status, epoch. Raises :class:`PolicyError` if it does not parse."""
-    engine = load_policy_file(path, overlays=overlays, trust=trust)
+    overlay status, epoch. Raises :class:`PolicyError` if it does not parse.
+
+    Inspection only: the file's ``"vocabulary"`` is validated but never
+    published to the process-wide policy layer, so checking a file leaves the
+    running policy's classes as they were."""
+    engine = _load_policy_file(path, overlays=overlays, trust=trust, watch=None,
+                               publish=False)
     return {
         "path": os.path.abspath(path),
         "rules": engine.policy_ids,

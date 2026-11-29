@@ -34,10 +34,10 @@ from __future__ import annotations
 from typing import Optional, Set
 from urllib.parse import urlparse
 
-from ..actions import NODE_EGRESS_ACTIONS, action_matches, canonical_actions
 from ..enforce import Decision
 from ..event import SensorEvent
 from ..policy.engine import Rule
+from ..vocabulary import builtin_members, in_class
 
 POLICY_ID = "host_fanout"
 
@@ -46,12 +46,15 @@ DEFAULT_LIMIT = 5
 # The one argument key this guard reads; named so a denial can attribute it.
 _URL_KEY = "url"
 
-# Egress action names this guard recognises. Kept to verbs that unambiguously
-# leave the process, so a same-named in-house tool is not shadowed.
-EGRESS_ACTIONS = frozenset({
-    "http_post", "http_get", "fetch", "request", "send",
-})
-EGRESS_ACTIONS = canonical_actions(EGRESS_ACTIONS | NODE_EGRESS_ACTIONS)
+# The vocabulary class this guard watches: anything that leaves over the
+# network. Read at evaluate time, so a tool registered later
+# (``vocabulary.register``) or mapped by a policy's ``"vocabulary"`` is covered
+# by a rule that is already built.
+EGRESS_CLASSES = ("egress.network",)
+
+# The built-in members of that class. Informational - for docs, tests and older
+# imports; the rule asks the vocabulary, not this set.
+EGRESS_ACTIONS = builtin_members(*EGRESS_CLASSES)
 
 
 def _host_of(args: object) -> Optional[str]:
@@ -87,7 +90,7 @@ def host_fanout_guard(limit: int = DEFAULT_LIMIT) -> Rule:
     seen: Set[str] = set()
 
     def rule(event: SensorEvent) -> Optional[Decision]:
-        if not action_matches(getattr(event, "action", None), EGRESS_ACTIONS):
+        if not in_class(getattr(event, "action", None), *EGRESS_CLASSES):
             return None
 
         host = _host_of(getattr(event, "args", None))

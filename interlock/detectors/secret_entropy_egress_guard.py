@@ -31,19 +31,22 @@ import math
 import re
 from typing import Dict, Optional
 
-from ..actions import NODE_EGRESS_ACTIONS, action_matches, canonical_actions
 from ..enforce import Decision
 from ..event import SensorEvent
 from ..policy.engine import Rule
+from ..vocabulary import builtin_members, in_class
 
 POLICY_ID = "secret_entropy"
 
-# Egress action names this guard recognises. Kept to unambiguous transport
-# verbs so a same-named in-house tool is not shadowed.
-EGRESS_ACTIONS = frozenset({
-    "http_post", "fetch", "request", "send", "upload",
-})
-EGRESS_ACTIONS = canonical_actions(EGRESS_ACTIONS | NODE_EGRESS_ACTIONS)
+# The vocabulary class this guard watches: anything that leaves over the
+# network. Read at evaluate time, so a tool registered later
+# (``vocabulary.register``) or mapped by a policy's ``"vocabulary"`` is covered
+# by a rule that is already built.
+EGRESS_CLASSES = ("egress.network",)
+
+# The built-in members of that class. Informational - for docs, tests and older
+# imports; the rule asks the vocabulary, not this set.
+EGRESS_ACTIONS = builtin_members(*EGRESS_CLASSES)
 
 # Argument keys that may carry outbound content. Only a str value under one of
 # these is tokenised.
@@ -85,7 +88,7 @@ def secret_entropy_egress_guard(
 ) -> Rule:
     """Build a Rule that blocks egress whose payload holds a high-entropy token.
 
-    For an action in :data:`EGRESS_ACTIONS`, each str value under a
+    For an action in :data:`EGRESS_CLASSES`, each str value under a
     :data:`CONTENT_KEYS` key is split into tokens; any token of at least
     *min_len* characters whose Shannon entropy is at or above *threshold*
     (bits/char) yields a BLOCK. Otherwise, including a non-egress action and a
@@ -93,7 +96,7 @@ def secret_entropy_egress_guard(
     """
 
     def rule(event: SensorEvent) -> Optional[Decision]:
-        if not action_matches(getattr(event, "action", None), EGRESS_ACTIONS):
+        if not in_class(getattr(event, "action", None), *EGRESS_CLASSES):
             return None
 
         args = getattr(event, "args", None)

@@ -31,10 +31,16 @@ from __future__ import annotations
 import re
 from typing import Dict, Optional
 
-from ..actions import NODE_EGRESS_ACTIONS, action_matches, canonical_actions
+from ..actions import (
+    NODE_EGRESS_ACTIONS,
+    CanonicalActionSet,
+    action_matches,
+    canonical_actions,
+)
 from ..enforce import Decision
 from ..event import SensorEvent
 from ..policy.engine import Rule
+from ..vocabulary import builtin_members, in_class
 
 POLICY_ID = "output_secret_redact"
 
@@ -57,15 +63,24 @@ PATTERN = re.compile(
     r"|ghp_[A-Za-z0-9]{36})\b"
 )
 
-# Egress action names this guard recognises. The result-side verbs are the
-# reason this rule exists - a call already completed and its output is leaving -
-# and ``http_post`` is included so the same relaying path is covered when the
-# result is forwarded straight from a tool call. A same-named in-house tool is
-# not shadowed because only an action carrying a content key is ever modified.
-EGRESS_ACTIONS = frozenset({
-    "tool_result", "return", "respond", "output", "log", "http_post",
-})
-EGRESS_ACTIONS = canonical_actions(EGRESS_ACTIONS | NODE_EGRESS_ACTIONS)
+# The vocabulary classes this guard scans: the result-side verbs, the reason
+# this rule exists - a call already completed and its output is leaving - and
+# the log and write sinks it may leave through. Read at evaluate time, so a tool
+# registered later (``vocabulary.register``) or mapped by a policy's
+# ``"vocabulary"`` is covered by a rule that is already built.
+EGRESS_CLASSES = ("egress.output", "egress.sink")
+
+# Watched by name as well: ``http_post`` covers the same relaying path when the
+# result is forwarded straight from a tool call. Deliberately not the whole
+# ``egress.network`` class, which the call-side redactors already scan. A
+# same-named in-house tool is not shadowed because only an action carrying a
+# content key is ever modified.
+ALSO_WATCHED = canonical_actions({"http_post"} | NODE_EGRESS_ACTIONS)
+
+# The built-in members of those classes, plus :data:`ALSO_WATCHED`.
+# Informational - for docs, tests and older imports; the rule asks the
+# vocabulary, not this set.
+EGRESS_ACTIONS = CanonicalActionSet(builtin_members(*EGRESS_CLASSES) | ALSO_WATCHED)
 
 # Argument keys that may carry outbound content. Destination keys are absent by
 # design; only a str under one of these is scanned.
@@ -77,16 +92,18 @@ CONTENT_KEYS = (
 def output_secret_redactor() -> Rule:
     """Build a Rule that masks vendor keys out of an egress action's payload.
 
-    For an action in :data:`EGRESS_ACTIONS`, every str value under a
-    :data:`CONTENT_KEYS` key has each :data:`PATTERN` match replaced with
-    :data:`MARKER`. When at least one key changed, the rule returns a MODIFY
-    carrying only the rewritten keys, so the send proceeds with the secret
-    stripped and the destination untouched. Otherwise - a clean payload, a
-    non-egress action, or a non-dict ``args`` - it returns None (no opinion).
+    For an action in :data:`EGRESS_CLASSES` or :data:`ALSO_WATCHED`, every str
+    value under a :data:`CONTENT_KEYS` key has each :data:`PATTERN` match
+    replaced with :data:`MARKER`. When at least one key changed, the rule
+    returns a MODIFY carrying only the rewritten keys, so the send proceeds
+    with the secret stripped and the destination untouched. Otherwise - a clean
+    payload, a non-egress action, or a non-dict ``args`` - it returns None (no
+    opinion).
     """
 
     def rule(event: SensorEvent) -> Optional[Decision]:
-        if not action_matches(getattr(event, "action", None), EGRESS_ACTIONS):
+        action = getattr(event, "action", None)
+        if not (in_class(action, *EGRESS_CLASSES) or action_matches(action, ALSO_WATCHED)):
             return None
 
         args = getattr(event, "args", None)

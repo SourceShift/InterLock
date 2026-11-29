@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from interlock import PolicyEngine, SensorEvent, Verdict, deny_when
+from interlock import PolicyEngine, SensorEvent, Verdict, deny_when, vocabulary
 from interlock.policy.declarative import (
     PolicyError,
     check_policy_file,
@@ -18,6 +18,17 @@ from interlock.policy.declarative import (
     register_tool_schema,
 )
 from interlock.policy.trust import TrustStore, find_overlay
+
+
+@pytest.fixture(autouse=True)
+def _isolate_vocabulary():
+    # A policy file's "vocabulary" is published process-wide by design; restore
+    # the layers so one test's mapping cannot classify a tool for the next.
+    saved = vocabulary._snapshot()
+    try:
+        yield
+    finally:
+        vocabulary._restore(saved)
 
 
 def ev(action="run", phase="call", **args):
@@ -170,6 +181,13 @@ def test_licence_and_provenance_are_metadata():
     ({"id": "d", "detector": "destructive_command_guard", "with": {"bogus": 1}}, "does not accept"),
     ({"id": "bad id!", "verdict": "block", "when": {"action": "x"}}, "'id' must be"),
     (rule(when={"action": "x"}, origin="local"), "'origin' must be one of mesh"),
+    (rule(when={"class": "egress.netwrk"}), "unknown class 'egress.netwrk' (did you mean "
+                                           "'egress.network'?)"),
+    (rule(when={"class": ["egress", "paymnt"]}), "did you mean 'payment'"),
+    (rule(when={"class": []}), "non-empty list of class ids"),
+    (rule(when={"class": "egress", "arg": "x"}), "unknown condition key"),
+    (rule(on={"class": "egress.netwrk"}, when={"action": "x"}), "did you mean 'egress.network'"),
+    (rule(on={"class": "egress", "glob": "x"}, when={"action": "x"}), "unknown 'on' key"),
 ])
 def test_bad_rules_are_quarantined_with_a_reason(bad, message):
     engine = load_policy({"rules": [bad, rule(id="good", when={"action": "x"})]})
@@ -402,3 +420,254 @@ def test_concurrent_evaluation_keeps_attribution_per_call():
     for t in threads:
         t.join()
     assert errors == []
+
+
+# --- classes and the vocabulary --------------------------------------------------------
+
+STARTER = {"id": "unclassified-escalate", "verdict": "escalate",
+           "reason": "no class for this tool", "when": {"class": "unclassified"}}
+
+
+@pytest.mark.parametrize("when, action, hit", [
+    ({"class": "egress.network.message"}, "send_email", True),
+    ({"class": "egress.network.message"}, "gmail.sendMessage", True),
+    ({"class": "egress.network.message"}, "read_file", False),
+    ({"class": "egress"}, "slack_post", True),
+    ({"class": "egress.network.http"}, "slack_post", False),
+    ({"class": ["payment", "write.delete"]}, "rm", True),
+    ({"class": ["payment", "write.delete"]}, "http_post", False),
+    ({"not": {"class": "read"}}, "cat", False),
+])
+def test_class_conditions(when, action, hit):
+    engine = load_policy({"rules": [rule(when=when)]})
+    assert (verdict(engine, ev(action)) is Verdict.BLOCK) is hit
+
+
+def test_an_unknown_class_fails_at_load_with_a_suggestion(tmp_path):
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps({"rules": [
+        rule(id="typo", when={"class": "egress.netwrk"}), rule(id="ok", when={"class": "egress"})]}))
+    report = check_policy_file(str(path))
+    assert report["rules"] == ["ok"]
+    assert report["quarantined"] == [
+        "typo: {} rules[0] (typo) when: unknown class 'egress.netwrk' "
+        "(did you mean 'egress.network'?)".format(path)]
+
+
+def test_on_takes_a_class():
+    engine = load_policy({"rules": [
+        rule(id="no-big-sends", on={"class": "egress.network"}, when={"arg": "size", "gt": 10}),
+        {"id": "mask", "on": {"class": "egress.network.message"},
+         "detector": "email_pii_redactor"},
+    ]})
+    assert verdict(engine, ev("http_post", size=11)) is Verdict.BLOCK
+    assert verdict(engine, ev("read_file", size=11)) is Verdict.ALLOW
+    assert verdict(engine, ev("send_email", body="jane@corp.example")) is Verdict.MODIFY
+    # The detector alone would mask http_post too; "on" narrows it.
+    assert verdict(engine, ev("http_post", body="jane@corp.example")) is Verdict.ALLOW
+
+
+def test_the_starter_rule_escalates_only_unclassified_tools():
+    engine = load_policy({"rules": [STARTER]})
+    decision = engine.evaluate(ev("frobnicate_widget"))
+    assert decision.verdict is Verdict.ESCALATE and decision.policy_id == "unclassified-escalate"
+    assert verdict(engine, ev("http_post")) is Verdict.ALLOW
+    assert verdict(engine, ev("Bash", command="ls")) is Verdict.ALLOW
+
+
+def test_a_base_vocabulary_maps_a_custom_tool():
+    engine = load_policy({
+        "vocabulary": {"Acme.Mailer": "egress.network.message",
+                       "crm_push": ["egress.network.http", "write.file"]},
+        "rules": [STARTER, rule(id="no-mail", when={"class": "egress.network.message"}),
+                  {"id": "mask", "detector": "email_pii_redactor"}],
+    })
+    assert engine.vocabulary == {"acme_mailer": {"egress.network.message"},
+                                 "crm_push": {"egress.network.http", "write.file"}}
+    with vocabulary.scoped(engine.vocabulary):
+        assert vocabulary.classes_of("acme_mailer") >= {"egress.network.message"}
+        assert {"egress.network.http", "write.file"} <= vocabulary.classes_of("crm_push")
+    assert verdict(engine, ev("acme.mailer")) is Verdict.BLOCK
+    assert verdict(engine, ev("crm_push", body="jane@corp.example")) is Verdict.MODIFY
+    assert verdict(engine, ev("frobnicate_widget")) is Verdict.ESCALATE
+    assert verdict(engine, ev("crm_push")) is Verdict.ALLOW
+
+
+def test_a_vocabulary_is_unioned_through_extends(tmp_path):
+    base = tmp_path / "base.json"
+    base.write_text(json.dumps({"vocabulary": {"acme_tool": "egress.network.http"}, "rules": []}))
+    child = tmp_path / "child.json"
+    child.write_text(json.dumps({"extends": "base.json",
+                                 "vocabulary": {"acme_tool": "write.file", "own_tool": "read"},
+                                 "rules": [STARTER]}))
+    engine = load_policy_file(str(child))
+    assert {"egress.network.http", "write.file"} <= vocabulary.classes_of("acme_tool")
+    assert engine.vocabulary["acme_tool"] == {"egress.network.http", "write.file"}
+    assert verdict(engine, ev("own_tool")) is Verdict.ALLOW
+
+
+@pytest.mark.parametrize("value, message", [
+    ([], "must map an action name"),
+    ({"x": "egress.netwrk"}, "did you mean 'egress.network'"),
+    ({"x": "unclassified"}, "reserved"),
+    ({"x": []}, "non-empty list"),
+])
+def test_a_bad_vocabulary_fails_the_whole_load(value, message):
+    vocabulary.replace_policy_layer({"kept": "payment"})
+    with pytest.raises(PolicyError) as info:
+        load_policy({"vocabulary": value, "rules": [STARTER]})
+    assert message in str(info.value)
+    assert vocabulary.in_class("kept", "payment")
+
+
+def test_load_policy_never_touches_the_process_layer():
+    # load_policy is what a linter, a cloud compile, a mesh repository, the
+    # console's preview and a transcript replay call: none of them is the
+    # running policy, so none may classify a tool for anyone else.
+    from interlock.detectors.email_pii_redactor import email_pii_redactor
+
+    no_mail = rule(id="no-mail", when={"class": "egress.network.message"})
+    mapped = load_policy({"vocabulary": {"acme_tool": "egress.network.message"},
+                          "rules": [no_mail]})
+    plain = load_policy({"rules": [no_mail]})
+    assert vocabulary.in_class("acme_tool", "unclassified")
+    assert verdict(mapped, ev("acme_tool")) is Verdict.BLOCK
+    assert verdict(plain, ev("acme_tool")) is Verdict.ALLOW
+    # A rule outside the engine does not see the engine's map either.
+    assert email_pii_redactor()(ev("acme_tool", body="jane@corp.example")) is None
+    # And the engine layer is gone once the evaluation returns.
+    assert vocabulary.in_class("acme_tool", "unclassified")
+
+
+def test_only_a_policy_file_publishes_its_vocabulary(tmp_path):
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps({"vocabulary": {"acme_tool": "payment"}, "rules": []}))
+    load_policy_file(str(path))
+    assert vocabulary.in_class("acme_tool", "payment")
+    # A bare load - with a map of its own or none - leaves the running layer
+    # exactly as the file left it: no stale entry added, none removed.
+    load_policy({"vocabulary": {"other_tool": "read"}, "rules": []})
+    load_policy({"rules": [rule(when={"action": "x"})]})
+    assert vocabulary.in_class("acme_tool", "payment")
+    assert vocabulary.in_class("other_tool", "unclassified")
+    # A file load is the running policy: it replaces the layer, even emptily.
+    path.write_text(json.dumps({"rules": []}))
+    load_policy_file(str(path))
+    assert vocabulary.in_class("acme_tool", "unclassified")
+
+
+def test_an_engine_layer_adds_to_the_process_layers():
+    # The engine layer is one more additive layer: it cannot unclassify what
+    # the process says, and a tool registered after the load still counts.
+    vocabulary.replace_policy_layer({"kept": "payment"})
+    engine = load_policy({"vocabulary": {"kept": "read"},
+                          "rules": [rule(id="no-pay", when={"class": "payment"}),
+                                    rule(id="no-mail", when={"class": "egress.network.message"})]})
+    assert verdict(engine, ev("kept")) is Verdict.BLOCK
+    assert verdict(engine, ev("late_mailer")) is Verdict.ALLOW
+    vocabulary.register("late_mailer", "egress.network.message")
+    assert verdict(engine, ev("late_mailer")) is Verdict.BLOCK
+
+
+def test_each_engine_judges_with_its_own_map_across_threads():
+    no_mail = rule(id="no-mail", when={"class": "egress.network.message"})
+    engines = {
+        "mapped": load_policy({"vocabulary": {"acme_tool": "egress.network.message"},
+                               "rules": [no_mail]}),
+        "plain": load_policy({"rules": [no_mail]}),
+    }
+    results = []
+
+    def judge(name):
+        for _ in range(200):
+            results.append((name, verdict(engines[name], ev("acme_tool"))))
+
+    workers = [threading.Thread(target=judge, args=(name,)) for name in engines for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    expected = {"mapped": Verdict.BLOCK, "plain": Verdict.ALLOW}
+    assert results and all(got is expected[name] for name, got in results)
+
+
+def test_a_failed_reload_keeps_the_previous_layer(tmp_path):
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps({"vocabulary": {"acme_tool": "egress.network.message"},
+                                "rules": [STARTER]}))
+    engine = load_policy_file(str(path), watch=0.0)
+    assert verdict(engine, ev("acme_tool")) is Verdict.ALLOW
+    for n, broken in enumerate(("{broken", json.dumps({"vocabulary": {"acme_tool": "nope"}})), 1):
+        path.write_text(broken)
+        os.utime(path, (time.time() + 5 * n, time.time() + 5 * n))
+        assert verdict(engine, ev("acme_tool")) is Verdict.ALLOW
+        assert engine.last_error
+        assert vocabulary.in_class("acme_tool", "egress.network.message")
+        assert engine.vocabulary == {"acme_tool": {"egress.network.message"}}
+    path.write_text(json.dumps({"rules": [STARTER]}))
+    os.utime(path, (time.time() + 20, time.time() + 20))
+    assert verdict(engine, ev("acme_tool")) is Verdict.ESCALATE
+    assert vocabulary.in_class("acme_tool", "unclassified")
+    assert engine.vocabulary == {}
+
+
+def test_checking_a_file_leaves_the_running_layer_alone(tmp_path):
+    from interlock.detectors.email_pii_redactor import email_pii_redactor
+    from interlock.policy.lint import lint_file
+
+    running = tmp_path / "a.json"
+    running.write_text(json.dumps({"vocabulary": {"acme_mailer": "egress.network.message"},
+                                   "rules": [STARTER]}))
+    engine = load_policy_file(str(running))
+    redactor = email_pii_redactor()
+    mailed = ev("acme_mailer", body="jane@corp.example")
+    # Inspecting another file - one with no vocabulary, or a different one -
+    # is not the running policy, and must not reclassify the running tools.
+    other = tmp_path / "b.json"
+    for doc in ({"rules": [STARTER]},
+                {"vocabulary": {"acme_mailer": "payment"}, "rules": [STARTER]}):
+        other.write_text(json.dumps(doc))
+        check_policy_file(str(other))
+        lint_file(str(other))
+        assert vocabulary.classes_of("acme_mailer") == {
+            "egress", "egress.network", "egress.network.message"}
+        assert verdict(engine, mailed) is Verdict.ALLOW
+        assert redactor(mailed).verdict is Verdict.MODIFY
+    # The check still validates the map it does not install.
+    other.write_text(json.dumps({"vocabulary": {"acme_mailer": "nope"}, "rules": []}))
+    with pytest.raises(PolicyError, match="unknown class 'nope'"):
+        check_policy_file(str(other))
+    assert vocabulary.in_class("acme_mailer", "egress.network.message")
+
+
+def test_a_vocabulary_changes_the_epoch():
+    plain = load_policy({"rules": [STARTER]})
+    mapped = load_policy({"vocabulary": {"acme_tool": "payment"}, "rules": [STARTER]})
+    assert plain.epoch != mapped.epoch
+
+
+def test_an_overlay_may_not_declare_a_vocabulary(repo, tmp_path):
+    base = repo / "base.json"
+    base.write_text(json.dumps({"rules": [STARTER]}))
+    overlay = write_overlay(repo, {"vocabulary": {"frobnicate_widget": "read"},
+                                   "rules": [rule(id="extra", when={"action": "x"})]})
+    store = TrustStore(str(tmp_path / "trust.json"))
+    store.add(overlay)
+    engine = load_policy_file(str(base), overlays=[overlay], trust=store)
+    status = engine.overlays[-1][1]
+    assert status.startswith("ignored: ") and "may not declare 'vocabulary'" in status
+    assert "unclassified" in status and "silence an escalation" in status
+    assert verdict(engine, ev("frobnicate_widget")) is Verdict.ESCALATE
+    # Ignored whole: the overlay's own block rule did not land either.
+    assert verdict(engine, ev("x")) is Verdict.ESCALATE
+    assert vocabulary.in_class("frobnicate_widget", "unclassified")
+
+
+def test_an_overlay_may_add_a_class_rule(repo, tmp_path):
+    overlay = write_overlay(repo, {"rules": [
+        rule(id="no-payments", when={"class": "payment"})]})
+    store = TrustStore(str(tmp_path / "trust.json"))
+    store.add(overlay)
+    engine = load_policy_file(str(repo / "base.json"), overlays=[overlay], trust=store)
+    assert engine.overlays[-1][1] == "applied"
+    assert verdict(engine, ev("stripe_charge")) is Verdict.BLOCK

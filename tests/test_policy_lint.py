@@ -170,3 +170,20 @@ def test_the_cli_exits_two_on_a_policy_that_does_not_load(tmp_path, capsys):
     path.write_text("{not json", encoding="utf-8")
     assert main(["policy", "lint", str(path)]) == 2
     assert "not valid JSON" in capsys.readouterr().err
+
+
+# --- class conditions ---------------------------------------------------------
+
+
+def test_a_class_condition_is_an_opaque_leaf(tmp_path, capsys):
+    doc = _doc(
+        {"id": "unclassified-escalate", "verdict": "escalate",
+         "reason": "no class for this tool", "when": {"class": "unclassified"}},
+        {"id": "no-mail", "verdict": "block",
+         "when": {"all": [{"class": "egress.network.message"}, {"action": "send_email"}]}},
+        {"id": "no-pay", "verdict": "block", "on": {"class": "payment"},
+         "when": {"arg": "amount", "gt": 100}},
+    )
+    assert lint_document(doc) == []
+    assert main(["policy", "lint", str(_write(tmp_path, doc))]) == 0
+    assert "no structural findings" in capsys.readouterr().out

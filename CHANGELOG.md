@@ -11,6 +11,45 @@ breaking changes land.
 
 ### Added
 
+- **One action vocabulary for every detector.** The 27 egress-aware detectors
+  each kept their own list of action names, in ten different versions, and a
+  tool missing from a list was invisible to that detector: `email_pii_redactor`
+  masked an address out of `send` but not out of `send_email`,
+  `gmail_send_message` or `slack_post`. `interlock/vocabulary.py` is now the one
+  place that says what an action *means*: a tree of dotted classes
+  (`egress.network.message` inside `egress.network` inside `egress`, plus
+  `egress.sink`, `egress.output`, `read.file`, `execute.shell`, `write.file`,
+  `write.delete`, `payment`, `llm` and the reserved `unclassified`), with the
+  common synonyms filed under them and every lookup going through
+  `canonical_action`. Lookups union the built-in layer, the running policy
+  file's, and what code registers through one merged index, so
+  `in_class(action, ...)` is a dict lookup on the hot path; while a declarative
+  policy evaluates, its own map is a fourth layer for that evaluation and
+  thread only (`vocabulary.scoped`). Every detector asks
+  it at evaluate time, so `vocabulary.register("acme_mailer",
+  "egress.network.message")` makes a redactor that is already built mask
+  `acme_mailer` calls. `classify_listing` registers memberships from an MCP
+  `tools/list` result's explicit `openWorldHint`/`destructiveHint` hints, and a
+  hint only ever adds scrutiny. Policies use it too: a `{"class": ...}`
+  condition, `"on": {"class": ...}`, and a top-level `"vocabulary"` section
+  that maps your own tool names into the classes (an unknown class fails at
+  load naming the closest one; a failed reload keeps the previous mapping; an
+  overlay may not declare one, because classifying a tool takes it out of
+  `unclassified` and could silence an escalation). The map stays on the engine
+  it compiles into (`DeclarativeEngine.vocabulary`): `load_policy`, which the
+  linter, cloud compiles, mesh repositories, console previews and transcript
+  replays call to inspect a document, never reclassifies a tool for anyone
+  else, and only `load_policy_file` - the running policy - also publishes it
+  process-wide. The documented
+  `unclassified-escalate` starter rule asks a human before any tool nobody has
+  classified, and `interlock policy classes` prints the tree, one action's
+  classes (`--action`), or the unclassified actions a receipt log saw, most
+  calls first (`--receipts`). `classes_of`, `in_class`, `members`, `register`
+  and `classify_listing` are exported from `interlock`. The vocabulary agrees
+  with `tiers.DEFAULT_CLASSES`, which is unchanged, and
+  `tests/test_vocabulary.py` enforces both that and that no detector lost a
+  name it covered before.
+
 - **Provenance survives a rewrite: derived labels.** A guarded call's delivered
   result is now also labelled `derived:<label>` for each origin label its
   arguments carried. So a summary of a fetched page, which shares no text with
@@ -793,6 +832,53 @@ breaking changes land.
 
 ### Changed
 
+- The egress detectors now cover their whole vocabulary class, not a hand-kept
+  list, so each watches more tool names than before and none watches fewer.
+  The 16 payload redactors (`egress.network` and `egress.sink`) and the
+  private-IP, raw-IP and URL-scheme guards (`egress.network`) now also see the
+  message synonyms (`send_email`, `gmail_send_message`, `slack_post`,
+  `post_message`, `sns_publish`, ...), `http_put`, `http_patch`, `http_delete`,
+  `http_request`, `curl`, `wget`, `download`, `browser_fetch`, `net_fetch` and
+  `httpserver`. `url_scheme_guard` judges those new names on their `url`,
+  `endpoint` and `uri` arguments only: a `host` is a hostname and an `address`
+  a mailbox, so reading them as URLs would block `send_email(address=...)` or
+  `http_request(host=...)` for a "missing scheme". The verbs it watched before
+  (`http_post`, `http_get`, `fetch`, `request`, `send`, `upload`, `http.fetch`)
+  read `host` and `address` exactly as they did. `data_volume_egress_guard`,
+  `secret_entropy_egress_guard` and `canary_leak_guard` also gain `http_get`: no
+  docstring or test stated why it was left out, so the omission was dropped.
+  These three refuse, rather than rewrite, and they gain the message synonyms
+  and the other new names above as well, so an oversized or high-entropy
+  `send_email` or `slack_post` body is now blocked where it was not before. `canary_leak_guard` still watches
+  `log` but not `write`. `egress_rate_limiter` now counts every
+  `egress.network` call, including `http_get`, `request` and the message tools,
+  against the same `limit`, except the generic `send_message` and
+  `post_message` (see `data_egress` below), and `host_fanout_guard` adds
+  `upload` and the message tools. `output_secret_redactor` adds `write` (`egress.sink`);
+  `output_email_redactor` is unchanged. In `data_egress`,
+  `network_egress_guard` and `pii_redaction_guard` read `egress.network` less
+  the bare verbs `send` and `request` and the generic `send_message` and
+  `post_message`, which the module excludes so an in-house tool of that name -
+  a chat agent's reply-to-user tool, say - is not denied fail-closed for
+  naming no destination (`egress_rate_limiter` skips the two generic names for
+  the same reason, so such an agent is not capped after `limit` replies; the
+  redactors still scan them). The other newly classified message tools
+  (`sns_publish`, `chat_post_message`, `teams_send_message`,
+  `discord_send_message`, ...) are now in `network_egress_guard`'s scope: under
+  an allowlist, such a call that names no destination argument is refused
+  fail-closed, exactly as `send_email` and `slack_post` already were. Give the
+  tool a destination argument the guard reads, or pass an explicit
+  `egress_actions=` list to keep the old scope;
+  `pii_redaction_guard` now also covers `http_patch`, which it lacked only
+  because the allowlist's PATCH support was added without widening the shared
+  set. `sensitive_path_guard` reads `read.file` and adds `head`, `tail`, `view`
+  and `read_text_file`. Those three factories' `egress_actions`, `actions` and
+  `read_actions` defaults are now `None`, meaning "ask the vocabulary"; an
+  explicit list is still honoured exactly. The module constants
+  (`EGRESS_ACTIONS`, `DEFAULT_EGRESS_ACTIONS`, ...) remain importable as
+  snapshots of the built-in layer. The coding-agent fetch tools (`WebFetch`,
+  `web_fetch`) are filed under `egress` but not `egress.network`, so the
+  coding-agent pack's verdicts do not change.
 - One command string is analyzed once per event. `PolicyEngine.evaluate` opens
   an analysis memo keyed on `(command, cwd)` for the rule loop (and the
   shadow pass reuses it), so the rules with an `intent` condition share one

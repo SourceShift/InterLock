@@ -13,6 +13,7 @@ from typing import Any, List, Optional
 
 from . import brace
 from . import sink
+from . import vocabulary
 from ._runtime import get_engine, set_engine
 from .approval import (
     Approval,
@@ -48,6 +49,7 @@ from .interceptors.mcp import enforce_tool_call, enforce_tool_result, guard_mcp_
 from .interceptors.openai import guard_tool_loop
 from .policy.engine import PolicyEngine, Rule, deny_tool, deny_when
 from .receipt import set_sink
+from .vocabulary import classes_of, classify_listing, in_class, members, register
 
 __version__ = "0.0.1"
 
@@ -102,6 +104,12 @@ __all__ = [
     "set_principal",
     "set_engine",
     "get_engine",
+    "vocabulary",
+    "classes_of",
+    "in_class",
+    "members",
+    "register",
+    "classify_listing",
     "__version__",
 ]
 

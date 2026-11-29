@@ -201,6 +201,20 @@ def test_a_quarantined_document_rule_refuses_the_load():
     assert "typo" in str(exc.value)
 
 
+def test_a_document_vocabulary_refuses_the_load():
+    # Only a document's rules reach the artifact's engine, so a "vocabulary"
+    # would be dropped in signing and a rule on a class it fills would allow
+    # what the same document blocks when loaded as a policy. Refuse instead.
+    mapped = [{"version": 1,
+               "vocabulary": {"acme_mailer": "egress.network.message"},
+               "rules": [{"id": "no-mail", "verdict": "block", "reason": "no mail",
+                          "when": {"class": "egress.network.message"}}]}]
+    with pytest.raises(ArtifactError) as exc:
+        load_artifact(_raw(seal_artifact(_body(documents=mapped))))
+    assert exc.value.code == "invalid_documents"
+    assert "'vocabulary'" in str(exc.value)
+
+
 def test_module_pin_mismatch_is_refused():
     with pytest.raises(ArtifactError) as exc:
         load_artifact(_raw(_scoped()), module="somewhere.else:templates")

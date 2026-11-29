@@ -4,7 +4,8 @@ Every public name you can import, with its real signature. Use this page to look
 things up. To learn how the pieces fit together, start with
 [concepts](../concepts.md) and the guides linked from each section.
 
-Everything in the first six sections is importable straight from `interlock`.
+Everything up to and including the [action vocabulary](#action-vocabulary) is
+importable straight from `interlock`.
 Scopes, receipts, the sandbox, and the testing helpers live in subpackages, and
 each section says which one.
 
@@ -22,6 +23,8 @@ each section says which one.
   `origin_for_tool`, `record_origin`, `tainted_labels`
 - [Run identity](#run-identity): `span`, `new_span`, `current_span`,
   `current_principal`, `current_parent_principal`, `set_principal`
+- [Action vocabulary](#action-vocabulary): `vocabulary`, `classes_of`,
+  `in_class`, `members`, `register`, `classify_listing`
 - [Scopes](#scopes-interlockpolicy): `interlock.policy`
 - [Receipts](#receipts-interlocksink-and-interlockreceipt): `interlock.sink`,
   `interlock.receipt`
@@ -862,6 +865,126 @@ value to [`enforce_tool_call`](#enforce_tool_call) and
 
 ---
 
+## Action vocabulary
+
+Guide: [declarative policies](../guides/policies.md#classes-and-synonyms).
+
+`interlock.vocabulary` says what kind of thing an action does: `send_email`,
+`gmail.sendMessage` and `slack_post` are all `egress.network.message`. Classes
+are dotted ids, and a class contains every class whose id extends it.
+`vocabulary.CLASSES` maps each id to a one-line description; an action no layer
+names is in the reserved class `unclassified`. The egress detectors and the
+declarative `{"class": ...}` condition ask these functions, at evaluate time,
+whether a call is in their classes.
+
+A lookup unions these layers: the built-in table; the running policy file's
+`"vocabulary"` (published by each successful `load_policy_file`, kept by a
+failed one, never touched by `load_policy`); what code registers; and, while a
+`DeclarativeEngine` evaluates, that engine's own `"vocabulary"`, which is in
+force for that evaluation and that thread only. A membership is only ever
+added. Every name is compared after `interlock.actions.canonical_action`, so
+spelling variants agree. The functions are also importable from
+`interlock.vocabulary`.
+
+### `classes_of`
+
+```python
+classes_of(action) -> FrozenSet[str]
+```
+
+Every class `action` belongs to, ancestors included:
+`classes_of("gmail.sendMessage")` is `{"egress", "egress.network",
+"egress.network.message"}`. An action no layer names, and a non-string one,
+returns `frozenset({"unclassified"})`. Never raises.
+
+### `in_class`
+
+```python
+in_class(action, *classes) -> bool
+```
+
+Whether `action` is in any of `classes`, or in a class inside one.
+`in_class(x, "unclassified")` is true exactly when no layer names `x`. A dict
+lookup, built to run on every call; an unknown class matches nothing rather
+than raising.
+
+### `members`
+
+```python
+members(cls) -> CanonicalActionSet
+```
+
+A snapshot of the actions currently in `cls` or a class inside it, across every
+layer, for docs and tests. A rule should call `in_class` when it evaluates
+instead, so a tool classified later still counts. `members("unclassified")` is
+empty; an unknown class raises `ValueError` naming the closest one.
+
+### `register`
+
+```python
+register(action, cls) -> None
+```
+
+The vocabulary's `register`: adds `action` to `cls` for the rest of the
+process. Additive and idempotent; it never removes a membership. An unknown
+class raises `ValueError` naming the closest one, and `"unclassified"` cannot
+be assigned.
+
+```python
+from interlock import SensorEvent, vocabulary
+from interlock.detectors.email_pii_redactor import email_pii_redactor
+
+rule = email_pii_redactor()
+vocabulary.register("acme_mailer", "egress.network.message")
+rule(SensorEvent(action="acme_mailer", args={"body": "jane@example.com"}))  # MODIFY
+```
+
+### `classify_listing`
+
+```python
+classify_listing(tools) -> Dict[str, FrozenSet[str]]
+```
+
+Registers memberships from an MCP `tools/list` result: a list of tools (dicts,
+or objects with `name` and `annotations`), or the result carrying them under
+`tools`. Only explicit hints count, and only to add scrutiny:
+`openWorldHint: true` puts a tool in `egress.network`, and
+`destructiveHint: true` without `readOnlyHint: true` puts it in
+`write.delete`. `readOnlyHint` adds and removes nothing, and an absent hint is
+not read as its protocol default. Returns each registered tool's canonical
+name with the classes its hints gave it. A malformed entry is skipped; it
+never raises.
+
+### `scoped`
+
+```python
+with vocabulary.scoped(mapping):
+    ...
+```
+
+Puts `mapping` (`{action: class | [classes]}`, validated first: a bad one
+raises `ValueError` before the block runs) in force as the engine layer for the
+`with` block only, in this thread. A nested block replaces the outer map rather
+than adding to it. A `DeclarativeEngine` does this around each evaluation with
+its `.vocabulary`; use it to ask what a policy's map makes of a tool without
+publishing it:
+
+```python
+from interlock import vocabulary
+from interlock.policy.declarative import load_policy
+
+engine = load_policy({"vocabulary": {"acme_mailer": "egress.network.message"}, "rules": []})
+vocabulary.in_class("acme_mailer", "unclassified")  # True: nothing was published
+with vocabulary.scoped(engine.vocabulary):
+    vocabulary.classes_of("acme_mailer")  # {"egress", "egress.network", "egress.network.message"}
+```
+
+`vocabulary.closed(mapping)` returns the validated map with every class's
+ancestors added, the form the engine keeps; `replace_policy_layer(mapping)`
+publishes a map process-wide, as `load_policy_file` does.
+
+---
+
 ## Scopes (`interlock.policy`)
 
 Guide: [scopes](../guides/scopes.md).
@@ -1553,9 +1676,9 @@ Guide: [declarative policies](../guides/policies.md).
 
 | Name | What it is |
 |---|---|
-| `load_policy(doc, *, source="<policy>", overlays=(), base_dir=None)` | Compile a document (and already-trusted overlay documents) into a `DeclarativeEngine`. |
-| `load_policy_file(path, *, overlays=(), trust=None, watch=None)` | Load a JSON/YAML file. Overlays apply only if `trust` approves their content; `watch` hot-reloads. |
-| `DeclarativeEngine` | A `PolicyEngine` with `.quarantined`, `.locked`, `.overlays`, `.documents`, `.reload()`, `.last_error`, and a content-hash `.epoch`. |
+| `load_policy(doc, *, source="<policy>", overlays=(), base_dir=None)` | Compile a document (and already-trusted overlay documents) into a `DeclarativeEngine`. Its `"vocabulary"` stays on the engine; nothing is published. |
+| `load_policy_file(path, *, overlays=(), trust=None, watch=None)` | Load a JSON/YAML file. Overlays apply only if `trust` approves their content; `watch` hot-reloads. The file's `"vocabulary"` is also published process-wide. |
+| `DeclarativeEngine` | A `PolicyEngine` with `.quarantined`, `.locked`, `.overlays`, `.documents`, `.vocabulary`, `.reload()`, `.last_error`, and a content-hash `.epoch`. |
 | `check_policy_file(path, *, overlays=(), trust=None) -> dict` | What `interlock policy check` prints. |
 | `register_tool_schema(action, arg_names)` | Declare an action's arguments so misspelled `arg` conditions fail at load. |
 | `parse_policy_text(text, *, fmt="json")`, `read_policy_file(path)`, `PolicyError` | Lower-level loading. |

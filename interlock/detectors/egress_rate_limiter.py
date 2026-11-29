@@ -5,7 +5,9 @@ Destination allowlists answer "may data go *here*?"; payload redaction answers
 an agent with a legitimate allowlisted host can still stream data out at
 machine speed, and every individual call looks fine. The volume is the signal.
 
-This Rule counts egress actions (``http_post``/``fetch``/``send``/``upload``) per
+This Rule counts egress actions (the vocabulary's ``egress.network`` class:
+``http_post``, ``fetch``, ``send_email``, ``upload``, ...; the generic
+``send_message`` and ``post_message`` aside, see :data:`UNCOUNTED`) per
 ``event.principal`` and, once a principal has made more than ``limit`` such
 calls, blocks every further one. The principal is the right axis because a rate
 is a property of the actor, not of the destination: two agents posting to the
@@ -31,18 +33,31 @@ from __future__ import annotations
 
 from typing import Optional
 
-from ..actions import NODE_EGRESS_ACTIONS, action_matches, canonical_actions
+from ..actions import CanonicalActionSet, action_matches, canonical_actions
 from ..counter_ledger import Counters
 from ..enforce import Decision
 from ..event import SensorEvent
 from ..policy.engine import Rule
+from ..vocabulary import builtin_members, in_class
 
 POLICY_ID = "egress_rate"
 
-# Actions that send data off the process and therefore spend egress budget.
-DEFAULT_EGRESS_ACTIONS = canonical_actions(
-    frozenset({"http_post", "fetch", "send", "upload"}) | NODE_EGRESS_ACTIONS
-)
+# The vocabulary class whose calls send data off the process and therefore
+# spend egress budget. Read at evaluate time, so a tool registered later
+# (``vocabulary.register``) or mapped by a policy's ``"vocabulary"`` is counted
+# by a rule that is already built.
+EGRESS_CLASSES = ("egress.network",)
+
+# The generic message verbs the class files but this rule does not count, for
+# the reason :mod:`interlock.detectors.data_egress` excludes them: a chat
+# agent's reply-to-user tool is often called ``send_message``, and capping it
+# would block a conversation after ``limit`` replies. A real message tool
+# (``send_email``, ``slack_post``, ...) is still counted.
+UNCOUNTED = canonical_actions({"send_message", "post_message"})
+
+# The built-in members of that class, less :data:`UNCOUNTED`. Informational -
+# for docs, tests and older imports; the rule asks the vocabulary, not this set.
+DEFAULT_EGRESS_ACTIONS = CanonicalActionSet(builtin_members(*EGRESS_CLASSES) - UNCOUNTED)
 
 
 def egress_rate_limiter(
@@ -71,7 +86,7 @@ def egress_rate_limiter(
     counters = Counters("egress-rate counter", state)
 
     def rule(event: SensorEvent) -> Optional[Decision]:
-        if not action_matches(event.action, DEFAULT_EGRESS_ACTIONS):
+        if not in_class(event.action, *EGRESS_CLASSES) or action_matches(event.action, UNCOUNTED):
             return None
         principal = event.principal
         if not isinstance(principal, str):

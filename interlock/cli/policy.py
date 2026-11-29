@@ -6,6 +6,9 @@
   interlock policy verify --artifact policy.json    # a distributed artifact
   interlock policy doctor                           # the native evaluator
   interlock policy lint policy.json                 # rules that can never work
+  interlock policy classes                          # the action vocabulary
+  interlock policy classes --action gmail.sendMessage
+  interlock policy classes --receipts receipts.jsonl --policy policy.json
 
 `check` loads the file the way the guard will: it lists the rules, the locked
 ones, any rule quarantined as invalid (with why), and each overlay's status.
@@ -13,9 +16,15 @@ ones, any rule quarantined as invalid (with why), and each overlay's status.
 and which backend decides which part. `doctor` reports whether the optional
 native accelerator is importable and which ABI it implements.
 
+`classes` prints the action vocabulary's class tree with each class's member
+count; `--action` prints the classes of one action instead, and `--receipts`
+lists the actions a receipt log saw that no class covers, most calls first -
+the tools a `{"class": "unclassified"}` rule would stop. `--policy` applies
+that policy's `"vocabulary"` first.
+
 Exit codes: 0 valid / available / nothing to report, 1 an invalid artifact, a
 file with quarantined rules, or a lint finding, 2 does not load / unavailable,
-64 bad action.
+3 a receipt log that cannot be read, 64 bad action or usage.
 """
 from __future__ import annotations
 
@@ -42,6 +51,13 @@ def add_arguments(parser) -> None:
     doctor = sub.add_parser(
         "doctor", help="report the native evaluator's availability and ABI")
     doctor.add_argument("--json", action="store_true")
+    classes = sub.add_parser("classes", help="show the action vocabulary's classes")
+    classes.add_argument("--action", metavar="NAME", help="print the classes of one action")
+    classes.add_argument("--receipts", metavar="FILE",
+                         help="list the unclassified actions a receipt log saw")
+    classes.add_argument("--policy", metavar="FILE",
+                         help="apply this policy file's vocabulary first")
+    classes.add_argument("--json", action="store_true")
 
 
 def run(args) -> int:
@@ -61,6 +77,8 @@ def run(args) -> int:
         return _verify(args)
     if args.policy_command == "doctor":
         return _doctor(args)
+    if args.policy_command == "classes":
+        return _classes(args)
     if args.policy_command == "lint":
         from ..policy.lint import lint_file
         try:
@@ -80,7 +98,8 @@ def run(args) -> int:
         return 1 if findings else 0
     if args.policy_command != "check":
         sys.stderr.write(
-            "interlock policy: choose an action: check, lint, show, verify, doctor\n")
+            "interlock policy: choose an action: check, lint, show, verify, doctor, "
+            "classes\n")
         return 64
     try:
         report = check_policy_file(args.file, overlays=args.overlay, trust=TrustStore())
@@ -98,6 +117,103 @@ def run(args) -> int:
         for overlay in report["overlays"]:
             print("  overlay {}: {}".format(overlay["path"], overlay["status"]))
     return 1 if report["quarantined"] else 0
+
+
+#: Receipts that record the guard's own bookkeeping, not a tool call.
+_AUDIT_ACTIONS = frozenset({"receipts.dropped", "policy.overlay"})
+
+
+def _classes(args) -> int:
+    """Print the vocabulary: its tree, one action's classes, or what a log
+    saw that no class covers."""
+    from .. import vocabulary
+    from ..actions import canonical_action
+
+    if args.action is not None and args.receipts is not None:
+        sys.stderr.write("interlock policy classes: give --action or --receipts, not both\n")
+        return 64
+    if args.action is not None and not canonical_action(args.action):
+        sys.stderr.write("interlock policy classes: --action needs an action name\n")
+        return 64
+    if args.policy:
+        from ..policy.declarative import PolicyError, load_policy_file
+        try:
+            load_policy_file(args.policy)
+        except PolicyError as exc:
+            sys.stderr.write("interlock policy: {}\n".format(exc))
+            return 2
+    if args.action is not None:
+        return _action_classes(args, vocabulary.classes_of(args.action))
+    if args.receipts is not None:
+        return _unclassified_receipts(args)
+    tree = []
+    for cls, description in vocabulary.CLASSES.items():
+        names = None if cls == vocabulary.UNCLASSIFIED else sorted(vocabulary.members(cls))
+        tree.append({"id": cls, "description": description,
+                     "members": None if names is None else len(names), "actions": names})
+    if args.json:
+        sys.stdout.write(json.dumps({"classes": tree}, indent=2) + "\n")
+        return 0
+    width = max(len(row["id"]) + 2 * row["id"].count(".") for row in tree)
+    for row in tree:
+        label = "  " * row["id"].count(".") + row["id"]
+        count = "-" if row["members"] is None else str(row["members"])
+        print("{:<{}}  {:>4}  {}".format(label, width, count, row["description"]))
+    return 0
+
+
+def _action_classes(args, found) -> int:
+    from ..actions import canonical_action
+
+    canonical = canonical_action(args.action)
+    if args.json:
+        sys.stdout.write(json.dumps({"action": args.action, "canonical": canonical,
+                                     "classes": sorted(found)}, indent=2) + "\n")
+        return 0
+    named = args.action if canonical == args.action else "{} ({})".format(args.action, canonical)
+    print("{}: {}".format(named, ", ".join(sorted(found))))
+    return 0
+
+
+def _unclassified_receipts(args) -> int:
+    from collections import Counter
+
+    from .. import vocabulary
+    from ..actions import canonical_action
+    from ..report import read_receipts
+
+    try:
+        receipts, bad = read_receipts(args.receipts)
+    except (OSError, UnicodeDecodeError) as exc:
+        sys.stderr.write("interlock policy: cannot read {}: {}\n".format(args.receipts, exc))
+        return 3
+    calls: Counter = Counter()
+    total = 0
+    for receipt in receipts:
+        if receipt.phase != "call" or receipt.action in _AUDIT_ACTIONS:
+            continue
+        total += 1
+        name = canonical_action(receipt.action)
+        if name and vocabulary.in_class(name, vocabulary.UNCLASSIFIED):
+            calls[name] += 1
+    rows = [{"action": name, "calls": count}
+            for name, count in sorted(calls.items(), key=lambda item: (-item[1], item[0]))]
+    if args.json:
+        sys.stdout.write(json.dumps({"receipts": args.receipts, "calls": total,
+                                     "unclassified": rows, "bad_lines": bad},
+                                    indent=2) + "\n")
+        return 0
+    if rows:
+        print("{}: {} unclassified action(s) in {} call(s)".format(
+            args.receipts, len(rows), total))
+        width = max(len(row["action"]) for row in rows)
+        for row in rows:
+            print("  {:<{}}  {}".format(row["action"], width, row["calls"]))
+    else:
+        print("{}: every action in {} call(s) has a class".format(args.receipts, total))
+    if bad:
+        print("  {} line(s) did not parse".format(len(bad)))
+    return 0
 
 
 #: Artifact refusals that mean "this host cannot materialise the artifact"

@@ -271,6 +271,9 @@ interlock policy show builtin:coding-agent        # print a built-in pack
 interlock policy verify --artifact policy.json    # a distributed artifact
 interlock policy doctor                           # the native evaluator
 interlock policy lint policy.json                 # rules that can never work
+interlock policy classes                          # the action vocabulary
+interlock policy classes --action gmail.sendMessage
+interlock policy classes --receipts receipts.jsonl --policy policy.json
 ```
 
 `check` loads the file the way the guard will: it lists the rules, the locked
@@ -279,9 +282,15 @@ ones, any rule quarantined as invalid (with why), and each overlay's status.
 and which backend decides which part. `doctor` reports whether the optional
 native accelerator is importable and which ABI it implements.
 
+`classes` prints the action vocabulary's class tree with each class's member
+count; `--action` prints the classes of one action instead, and `--receipts`
+lists the actions a receipt log saw that no class covers, most calls first -
+the tools a `{"class": "unclassified"}` rule would stop. `--policy` applies
+that policy's `"vocabulary"` first.
+
 Exit codes: 0 valid / available / nothing to report, 1 an invalid artifact, a
 file with quarantined rules, or a lint finding, 2 does not load / unavailable,
-64 bad action.
+3 a receipt log that cannot be read, 64 bad action or usage.
 
 ```text
 usage: interlock policy [-h] ACTION ...
@@ -290,6 +299,7 @@ usage: interlock policy lint [-h] [--json] file
 usage: interlock policy show [-h] name
 usage: interlock policy verify [-h] --artifact PATH [--json]
 usage: interlock policy doctor [-h] [--json]
+usage: interlock policy classes [-h] [--action NAME] [--receipts FILE] [--policy FILE] [--json]
 ```
 
 ## `interlock learn`

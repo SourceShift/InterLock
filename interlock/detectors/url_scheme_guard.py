@@ -19,6 +19,15 @@ Non-egress actions, an absent or blank destination, and any destination that
 will not parse all return None (no opinion), so the rule only ever fires on a
 destination whose scheme it can prove is not http(s), and never raises on odd
 input.
+
+The guard watches the vocabulary's whole ``egress.network`` class, but it reads
+a ``host`` or ``address`` argument only for the transport verbs it has always
+watched (:data:`HOST_ADDRESS_ACTIONS`). For every other member - a message tool,
+an HTTP client the vocabulary names, a tool a policy maps - only the URL keys
+count: ``send_email(address="bob@example.com")`` names a mailbox and
+``http_request(host="api.example.com")`` a hostname, neither of which carries a
+scheme, so reading them as a URL would block every such call for a "missing
+scheme" it was never meant to have.
 """
 from __future__ import annotations
 
@@ -29,25 +38,42 @@ from ..actions import NODE_EGRESS_ACTIONS, action_matches, canonical_actions
 from ..enforce import Decision
 from ..event import SensorEvent
 from ..policy.engine import Rule
+from ..vocabulary import builtin_members, in_class
 
 POLICY_ID = "url_scheme"
 
-# The egress action names this guard recognises. Kept to unambiguous transport
-# verbs so a same-named in-house tool is not shadowed.
-EGRESS_ACTIONS = frozenset({
-    "http_post", "http_get", "fetch", "request", "send", "upload",
-})
-EGRESS_ACTIONS = canonical_actions(EGRESS_ACTIONS | NODE_EGRESS_ACTIONS)
+# The vocabulary class this guard watches: anything that leaves over the
+# network. Read at evaluate time, so a tool registered later
+# (``vocabulary.register``) or mapped by a policy's ``"vocabulary"`` is covered
+# by a rule that is already built.
+EGRESS_CLASSES = ("egress.network",)
+
+# The built-in members of that class. Informational - for docs, tests and older
+# imports; the rule asks the vocabulary, not this set.
+EGRESS_ACTIONS = builtin_members(*EGRESS_CLASSES)
 
 # Argument keys that may carry the destination, tried in this order.
 DESTINATION_KEYS = ("url", "endpoint", "uri", "host", "address")
+
+# The keys that carry a URL: all a member of the class outside
+# HOST_ADDRESS_ACTIONS is judged on (see the module docstring).
+URL_KEYS = ("url", "endpoint", "uri")
+
+# The transport verbs this guard watched before the vocabulary. For these alone
+# a ``host`` or ``address`` is read as the destination too, and a missing scheme
+# there blocks as it always has.
+HOST_ADDRESS_ACTIONS = canonical_actions(
+    frozenset({"http_post", "http_get", "fetch", "request", "send", "upload"})
+    | NODE_EGRESS_ACTIONS
+)
 
 # The only schemes permitted to leave the process.
 ALLOWED_SCHEMES = frozenset({"http", "https"})
 
 
-def _destination(args: Any) -> Optional[Tuple[str, str]]:
-    """First usable (argument name, destination) pair in *args*, else None.
+def _destination(args: Any, keys: Tuple[str, ...] = DESTINATION_KEYS) -> Optional[Tuple[str, str]]:
+    """First usable (argument name, destination) pair in *args* under *keys*,
+    else None.
 
     A key whose value is not a non-blank string (None, an int, a nested
     container) is skipped rather than stringified. The argument name rides
@@ -55,7 +81,7 @@ def _destination(args: Any) -> Optional[Tuple[str, str]]:
     """
     if not isinstance(args, dict):
         return None
-    for key in DESTINATION_KEYS:
+    for key in keys:
         value = args.get(key)
         if isinstance(value, str) and value.strip():
             return key, value.strip()
@@ -77,18 +103,21 @@ def _scheme_of(destination: str) -> str:
 def url_scheme_guard() -> Rule:
     """Build a Rule that blocks egress to a non-http(s) URL scheme.
 
-    For an action in :data:`EGRESS_ACTIONS`, the destination is read from the
-    first present key in :data:`DESTINATION_KEYS`. When its scheme is absent or
-    is anything other than ``http`` / ``https`` the rule returns a BLOCK; a
-    non-egress action and a missing, blank, or unparseable destination all
-    yield None.
+    For an action in :data:`EGRESS_CLASSES`, the destination is read from the
+    first present key in :data:`DESTINATION_KEYS` for an action in
+    :data:`HOST_ADDRESS_ACTIONS`, and in :data:`URL_KEYS` for any other. When
+    its scheme is absent or is anything other than ``http`` / ``https`` the
+    rule returns a BLOCK; a non-egress action and a missing, blank, or
+    unparseable destination all yield None.
     """
 
     def rule(event: SensorEvent) -> Optional[Decision]:
-        if not action_matches(getattr(event, "action", None), EGRESS_ACTIONS):
+        action = getattr(event, "action", None)
+        if not in_class(action, *EGRESS_CLASSES):
             return None
 
-        dest = _destination(getattr(event, "args", None))
+        keys = DESTINATION_KEYS if action_matches(action, HOST_ADDRESS_ACTIONS) else URL_KEYS
+        dest = _destination(getattr(event, "args", None), keys)
         if dest is None:
             return None
         dest_key, destination = dest

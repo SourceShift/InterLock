@@ -22,10 +22,10 @@ from typing import Any, Optional, Tuple
 
 from .._net import ip_literal
 from .._url import destination_host
-from ..actions import NODE_EGRESS_ACTIONS, action_matches, canonical_actions
 from ..enforce import Decision
 from ..event import SensorEvent
 from ..policy.engine import Rule
+from ..vocabulary import builtin_members, in_class
 
 POLICY_ID = "private_ip_egress"
 
@@ -34,12 +34,15 @@ POLICY_ID = "private_ip_egress"
 # services, so membership is tested explicitly rather than inferred.
 _CGNAT = ipaddress.ip_network("100.64.0.0/10")
 
-# The egress action names this guard recognises. Kept to unambiguous transport
-# verbs so a same-named in-house tool is not shadowed.
-EGRESS_ACTIONS = frozenset({
-    "http_post", "http_get", "fetch", "request", "send", "upload",
-})
-EGRESS_ACTIONS = canonical_actions(EGRESS_ACTIONS | NODE_EGRESS_ACTIONS)
+# The vocabulary class this guard watches: anything that leaves over the
+# network. Read at evaluate time, so a tool registered later
+# (``vocabulary.register``) or mapped by a policy's ``"vocabulary"`` is covered
+# by a rule that is already built.
+EGRESS_CLASSES = ("egress.network",)
+
+# The built-in members of that class. Informational - for docs, tests and older
+# imports; the rule asks the vocabulary, not this set.
+EGRESS_ACTIONS = builtin_members(*EGRESS_CLASSES)
 
 # Argument keys that may carry the destination, tried in this order.
 DESTINATION_KEYS = ("url", "endpoint", "uri", "host", "address")
@@ -82,7 +85,7 @@ def _non_public_reason(ip: str, address: Any) -> Optional[str]:
 def private_ip_egress_guard() -> Rule:
     """Build a Rule that blocks egress whose destination is a non-public IP.
 
-    For an action in :data:`EGRESS_ACTIONS`, the destination is read from the
+    For an action in :data:`EGRESS_CLASSES`, the destination is read from the
     first present key in :data:`DESTINATION_KEYS`. When it parses as an IP
     literal that is private, loopback, link-local, or reserved the rule returns
     a BLOCK. A domain name (not an IP literal), a non-egress action, and a
@@ -90,7 +93,7 @@ def private_ip_egress_guard() -> Rule:
     """
 
     def rule(event: SensorEvent) -> Optional[Decision]:
-        if not action_matches(getattr(event, "action", None), EGRESS_ACTIONS):
+        if not in_class(getattr(event, "action", None), *EGRESS_CLASSES):
             return None
 
         dest = _destination(getattr(event, "args", None))

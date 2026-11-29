@@ -29,10 +29,10 @@ from __future__ import annotations
 import re
 from typing import Dict, Optional
 
-from ..actions import NODE_EGRESS_ACTIONS, action_matches, canonical_actions
 from ..enforce import Decision
 from ..event import SensorEvent
 from ..policy.engine import Rule
+from ..vocabulary import builtin_members, in_class
 
 POLICY_ID = "jwt_redact"
 
@@ -47,13 +47,15 @@ PATTERN = re.compile(
     r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
 )
 
-# Egress action names this guard recognises. Kept to verbs that unambiguously
-# leave the process, so a same-named in-house tool is not shadowed.
-EGRESS_ACTIONS = frozenset({
-    "http_post", "http_get", "fetch", "request", "send", "upload",
-    "log", "write",
-})
-EGRESS_ACTIONS = canonical_actions(EGRESS_ACTIONS | NODE_EGRESS_ACTIONS)
+# The vocabulary classes this guard scans: anything that leaves over the
+# network, plus the log and write sinks. Read at evaluate time, so a tool
+# registered later (``vocabulary.register``) or mapped by a policy's
+# ``"vocabulary"`` is covered by a rule that is already built.
+EGRESS_CLASSES = ("egress.network", "egress.sink")
+
+# The built-in members of those classes. Informational - for docs, tests and
+# older imports; the rule asks the vocabulary, not this set.
+EGRESS_ACTIONS = builtin_members(*EGRESS_CLASSES)
 
 # Argument keys that may carry outbound content. Destination keys are absent by
 # design; only a str under one of these is scanned.
@@ -65,7 +67,7 @@ CONTENT_KEYS = (
 def jwt_redactor() -> Rule:
     """Build a Rule that masks JWTs out of an outbound action's payload.
 
-    For an action in :data:`EGRESS_ACTIONS`, every str value under a
+    For an action in :data:`EGRESS_CLASSES`, every str value under a
     :data:`CONTENT_KEYS` key has each :data:`PATTERN` match replaced with
     :data:`MARKER`. When at least one key changed, the rule returns a MODIFY
     carrying only the rewritten keys, so the send proceeds with the token
@@ -74,7 +76,7 @@ def jwt_redactor() -> Rule:
     """
 
     def rule(event: SensorEvent) -> Optional[Decision]:
-        if not action_matches(getattr(event, "action", None), EGRESS_ACTIONS):
+        if not in_class(getattr(event, "action", None), *EGRESS_CLASSES):
             return None
 
         args = getattr(event, "args", None)

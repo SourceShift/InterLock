@@ -34,39 +34,41 @@ import re
 from typing import Any, Callable, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .._url import destination_host
-from ..actions import (
-    NODE_EGRESS_ACTIONS,
-    NODE_READ_ACTIONS,
-    action_matches,
-    canonical_actions,
-)
+from ..actions import CanonicalActionSet, action_matches, canonical_actions
 from ..enforce import Decision
 from ..event import SensorEvent
 from ..flow import flow_matches
 from ..masking import _LinearEmailPattern, _LinearPrivateKeyPattern, card_number
 from ..policy.engine import Rule
+from ..vocabulary import builtin_members, in_class
 
 NETWORK_EGRESS_POLICY_ID = "network_egress"
 SENSITIVE_PATH_POLICY_ID = "sensitive_path"
 PII_REDACTION_POLICY_ID = "pii_redaction"
 
-# Action names that send data off the process. Names that are unambiguously
-# network egress; bare verbs like "get"/"post" are deliberately excluded so the
-# guard does not shadow an unrelated in-house tool that happens to be named
-# "get". Callers extend this set for their own transport names.
-DEFAULT_EGRESS_ACTIONS = canonical_actions(frozenset({
-    "http_post", "http_get", "http_put", "http_delete", "http_request",
-    "fetch", "upload", "download", "webhook", "curl", "wget",
-    "send_email", "sendmail", "email", "smtp_send",
-    "slack_post", "post_webhook", "publish_message", "notify_external",
-}) | NODE_EGRESS_ACTIONS)
+# The vocabulary class whose calls send data off the process, which the egress
+# allowlist and PII redaction watch by default. Read at evaluate time, so a tool
+# registered later (``vocabulary.register``) or mapped by a policy's
+# ``"vocabulary"`` is covered by a rule that is already built. Callers who pass
+# their own ``egress_actions``/``actions`` list get exactly that list instead.
+EGRESS_CLASSES = ("egress.network",)
 
-# The network allowlist's own default set. It adds the PATCH verb the same
-# HTTP transport carries; ``DEFAULT_EGRESS_ACTIONS`` stays the frozen set PII
-# redaction shares so this guard's coverage does not widen that guard's scope.
-DEFAULT_NETWORK_EGRESS_ACTIONS = canonical_actions(
-    DEFAULT_EGRESS_ACTIONS | frozenset({"http_patch"})
-)
+# Bare verbs are deliberately excluded, even though the vocabulary files them
+# under network egress, so the guards do not shadow an unrelated in-house tool
+# that happens to be named "send" (the allowlist would deny it fail-closed for
+# naming no destination). The generic message verbs are excluded for the same
+# reason: a chat agent's reply-to-user tool is often called "send_message".
+# Name such a tool in an explicit list to watch it.
+BARE_VERBS = canonical_actions({"send", "request", "send_message", "post_message"})
+
+# The built-in members of that class, less :data:`BARE_VERBS`. Informational -
+# for docs, tests and older imports; the guards ask the vocabulary, not this set.
+DEFAULT_EGRESS_ACTIONS = CanonicalActionSet(builtin_members(*EGRESS_CLASSES) - BARE_VERBS)
+
+# The network allowlist's default, kept as its own name for older imports. It
+# once added the PATCH verb that PII redaction lacked; both guards now read the
+# same class, so the two are the same set.
+DEFAULT_NETWORK_EGRESS_ACTIONS = DEFAULT_EGRESS_ACTIONS
 
 # Argument keys that carry a destination (a URL, host, or recipient address).
 # cc/bcc are blind recipients, proxy is the hop the request is sent through,
@@ -78,11 +80,13 @@ DEFAULT_DESTINATION_KEYS = (
     "cc", "bcc", "proxy", "url_list", "urls", "endpoints",
 )
 
-# Read actions the sensitive-path guard watches.
-DEFAULT_READ_ACTIONS = canonical_actions(frozenset({
-    "read_file", "read", "open", "cat", "load_file", "load",
-    "fs_read", "get_file", "fetch_file", "readlines", "slurp",
-}) | NODE_READ_ACTIONS)
+# The vocabulary class the sensitive-path guard watches by default: a read of
+# one file's contents. Listing and searching (``read``) are not included.
+READ_CLASSES = ("read.file",)
+
+# The built-in members of that class. Informational, like
+# :data:`DEFAULT_EGRESS_ACTIONS`.
+DEFAULT_READ_ACTIONS = builtin_members(*READ_CLASSES)
 
 # Argument keys that carry a filesystem path.
 DEFAULT_PATH_KEYS = (
@@ -114,6 +118,16 @@ DEFAULT_SENSITIVE_PATHS = (
     "~/.ssh", "~/.aws/credentials", "~/.aws/config", "~/.gnupg",
     "~/.kube/config", "~/.netrc", ".env", "id_rsa",
 )
+
+
+def _membership(names: Optional[Iterable[str]], classes: Tuple[str, ...],
+                excluded: CanonicalActionSet = CanonicalActionSet()) -> Callable[[object], bool]:
+    """The action test a guard makes: exactly *names* when the caller gave a
+    list, else the vocabulary's *classes* at evaluate time, less *excluded*."""
+    if names is not None:
+        allowed = canonical_actions(names)
+        return lambda action: action_matches(action, allowed)
+    return lambda action: in_class(action, *classes) and not action_matches(action, excluded)
 
 
 def _normalize_host(value: str) -> str:
@@ -149,14 +163,16 @@ def _destinations(args: Any, keys: Iterable[str]) -> List[Tuple[str, str]]:
 def network_egress_guard(
     allowed_hosts: Iterable[str],
     *,
-    egress_actions: Iterable[str] = DEFAULT_NETWORK_EGRESS_ACTIONS,
+    egress_actions: Optional[Iterable[str]] = None,
     destination_keys: Iterable[str] = DEFAULT_DESTINATION_KEYS,
     block_origins: Optional[Iterable[str]] = None,
     reason: Optional[str] = None,
 ) -> Rule:
     """Rule: permit an outbound action only to allowlisted destination hosts.
 
-    An action counts as egress when its name is in ``egress_actions``, compared
+    An action counts as egress when the vocabulary files it under
+    ``egress.network`` (bare verbs aside, see :data:`BARE_VERBS`), or, when
+    ``egress_actions`` is given, when its name is in that list - compared
     case-insensitively so an adapter that spells ``HTTP_POST`` is still covered;
     a custom action name keeps working. For such an action every destination in
     its arguments must resolve to a host that is, or is a subdomain of, an entry
@@ -181,11 +197,11 @@ def network_egress_guard(
     Non-egress actions get no opinion (None), leaving them to other rules.
     """
     allowed = {_normalize_host(h) for h in allowed_hosts if isinstance(h, str)}
-    actions = canonical_actions(egress_actions)
+    is_egress = _membership(egress_actions, EGRESS_CLASSES, BARE_VERBS)
     origins = [item for item in (block_origins or ()) if isinstance(item, str) and item]
 
     def rule(event: SensorEvent) -> Optional[Decision]:
-        if not action_matches(getattr(event, "action", None), actions):
+        if not is_egress(getattr(event, "action", None)):
             return None
         if origins:
             hit = flow_matches(event, origins, "*")
@@ -233,7 +249,7 @@ def _path_is_sensitive(value: str, patterns: Iterable[str]) -> bool:
 def sensitive_path_guard(
     sensitive_paths: Iterable[str] = DEFAULT_SENSITIVE_PATHS,
     *,
-    read_actions: Iterable[str] = DEFAULT_READ_ACTIONS,
+    read_actions: Optional[Iterable[str]] = None,
     path_keys: Iterable[str] = DEFAULT_PATH_KEYS,
     reason: Optional[str] = None,
 ) -> Rule:
@@ -241,13 +257,15 @@ def sensitive_path_guard(
 
     Matches an exact path, anything under a sensitive directory, or a bare
     filename (``.env``, ``id_rsa``) wherever it sits. Read actions on any other
-    path, and every non-read action, get no opinion.
+    path, and every non-read action, get no opinion. A read action is one the
+    vocabulary files under ``read.file``, or, when ``read_actions`` is given,
+    one named in that list.
     """
     patterns = tuple(p for p in sensitive_paths if isinstance(p, str))
-    actions = canonical_actions(read_actions)
+    is_read = _membership(read_actions, READ_CLASSES)
 
     def rule(event: SensorEvent) -> Optional[Decision]:
-        if not action_matches(event.action, actions):
+        if not is_read(event.action):
             return None
         for key in path_keys:
             val = event.args.get(key) if isinstance(event.args, dict) else None
@@ -334,7 +352,7 @@ def _redact_text(
 
 def pii_redaction_guard(
     *,
-    actions: Iterable[str] = DEFAULT_EGRESS_ACTIONS,
+    actions: Optional[Iterable[str]] = None,
     content_keys: Iterable[str] = DEFAULT_CONTENT_KEYS,
     patterns: Sequence[PiiPattern] = DEFAULT_PII_PATTERNS,
     marker: str = DEFAULT_REDACTION_MARKER,
@@ -342,8 +360,9 @@ def pii_redaction_guard(
 ) -> Rule:
     """Rule: mask PII/secrets out of an outbound action's payload, don't block it.
 
-    For an action in ``actions`` (network egress by default), every payload field
-    in ``content_keys`` is scanned; any match of ``patterns`` (emails, vendor API
+    For an action in ``actions`` (by default, what the vocabulary files under
+    ``egress.network``, bare verbs aside), every payload field in
+    ``content_keys`` is scanned; any match of ``patterns`` (emails, vendor API
     keys, private-key blocks, Luhn-valid card numbers) is replaced with
     ``marker``. When something was masked the rule returns a MODIFY carrying only
     the rewritten fields, so the send proceeds with the secret stripped. When the
@@ -354,7 +373,7 @@ def pii_redaction_guard(
     It masks structured secrets inside an otherwise legitimate message; it is not
     a substitute for the allowlist against a raw file dump to an attacker host.
     """
-    act = canonical_actions(actions)
+    is_egress = _membership(actions, EGRESS_CLASSES, BARE_VERBS)
     keys = tuple(content_keys)
 
     def _redact_value(value: Any, depth: int = 0) -> Tuple[Any, bool]:
@@ -393,7 +412,7 @@ def pii_redaction_guard(
         return value, False
 
     def rule(event: SensorEvent) -> Optional[Decision]:
-        if not action_matches(event.action, act) or not isinstance(event.args, dict):
+        if not is_egress(event.action) or not isinstance(event.args, dict):
             return None
         changed: dict = {}
         for key in keys:

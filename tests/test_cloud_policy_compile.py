@@ -184,6 +184,27 @@ def test_a_quarantined_rule_refuses_the_compile():
     assert "typo" in exc.value.message
 
 
+def test_a_document_vocabulary_refuses_the_compile():
+    # The artifact carries only the documents' rules, so signing a document's
+    # "vocabulary" would ship a mapping the host never applies.
+    from interlock import vocabulary
+
+    with pytest.raises(CompileError) as exc:
+        compile_from_source(
+            [{"version": 1,
+              "vocabulary": {"acme_mailer": "egress.network.message"},
+              "rules": [{"id": "no-mail", "verdict": "block", "reason": "no mail",
+                         "when": {"class": "egress.network.message"}}]}],
+            {"version": 1, "bindings": {}},
+            corpus=DEFAULT_CORPUS,
+        )
+    assert exc.value.code == "bad_artifact"
+    assert "'vocabulary'" in exc.value.message
+    # Compiling inspects a document; it must not classify the tool for the
+    # rest of the process (load_policy keeps the map on its own engine).
+    assert vocabulary.in_class("acme_mailer", "unclassified")
+
+
 # -- module references --------------------------------------------------
 
 def test_scoped_bindings_without_any_module_are_refused_with_the_exact_message():

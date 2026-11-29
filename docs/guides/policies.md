@@ -48,7 +48,7 @@ rule set exactly as it was.
 | `reason` | What a blocked caller or an approver is told |
 | `set` | For `modify`: the argument values to rewrite |
 | `phase` | `call` (default) or `result` |
-| `on` | Limit the rule to an action, a list of actions, or `{"glob": ...}` |
+| `on` | Limit the rule to an action, a list of actions, `{"glob": ...}`, or `{"class": ...}` |
 | `locked` | `true`: no file that extends this one, and no overlay, can disable it |
 | `detector` + `with` | Instead of `when`/`verdict`: any [catalogued detector](../reference/detectors.md), by name, with its keyword arguments |
 | `widenable` | For a detector rule: the list parameters an overlay may extend |
@@ -111,6 +111,7 @@ those cases); `64` the command line was wrong.
 |---|---|
 | `{"all": [c, ...]}` / `{"any": [...]}` / `{"not": c}` | all / any / none of the parts match |
 | `{"action": "name"}`, `["a", "b"]`, `{"glob": "mcp__github__*"}` | the tool name matches |
+| `{"class": "egress.network"}`, `{"class": ["payment", "write.delete"]}` | the tool belongs to any of these [classes](#classes-and-synonyms), or to a class inside one |
 | `{"field": F, OP: value}` | an event field passes the test; F is `action`, `principal`, `phase`, `span_id`, `parent_principal` or `call_id` |
 | `{"arg": "name", OP: value}` | a tool argument passes the test; `"a.b"` reaches into nested objects, `"items.0"` into lists |
 | `{"intent": "selector"}` | a string argument is a shell command that does this (add `"arg": "command"` to look at one argument only) |
@@ -132,6 +133,129 @@ Shell-intent selectors are listed in [parsed shell commands](detectors.md#parsed
 `git.push.force`, `pkg.publish`, `net.fetch_exec`, `fs.delete.recursive:critical`
 and so on. A prefix matches its family (`"git"` covers every `git.*` intent),
 and `:detail` or `:critical` narrows it.
+
+## Classes and synonyms
+
+An action name says which tool ran; a **class** says what kind of thing it
+did. `send_email`, `gmail.sendMessage` and `slack_post` are three tools and
+one class, `egress.network.message`: a message left the host. One rule on the
+class covers every tool in it, including tools you add later.
+
+Classes are dotted, and a class contains every class whose name extends it:
+`egress.network.message` is inside `egress.network`, which is inside `egress`.
+
+| Class | Holds |
+|---|---|
+| `egress` | anything that moves data out of the process |
+| `egress.network` | sends data over the network to another host |
+| `egress.network.http` | an HTTP request or another network fetch: `http_post`, `fetch`, `curl`, `download`, ... |
+| `egress.network.message` | email, chat, a webhook or a notification: `send_email`, `slack_post`, `post_webhook`, `sns_publish`, ... |
+| `egress.network.upload` | a file or an object sent to remote storage: `upload` |
+| `egress.sink` | a payload written to a log or a file that outlives the call: `log`, `write` |
+| `egress.output` | a result handed back out: `respond`, `output`, `return`, `tool_result` |
+| `read`, `read.file` | reads; `read.file` is a read of one file's contents (`read_file`, `cat`, `fs.readFile`) |
+| `execute`, `execute.shell` | runs code; `execute.shell` runs a shell command or spawns a process |
+| `write`, `write.file`, `write.delete` | changes local state; a file write or edit, or a delete |
+| `payment` | moves money |
+| `llm` | a language-model call, or a tool acting under the operator's model grant |
+| `unclassified` | an action no class names |
+
+An action may sit in more than one class: `write` is both `write.file` and
+`egress.sink`. Names are compared after the usual spelling fold, so
+`gmail.sendMessage`, `gmailSendMessage` and `gmail_send_message` are one
+action. To see the whole tree, or where one tool lands:
+
+```bash
+interlock policy classes                         # every class, with its member count
+interlock policy classes --action gmail.sendMessage
+```
+
+**In a rule**, `{"class": ...}` is a condition like any other, and `"on"` takes
+it too:
+
+```json
+{"id": "no-outbound-mail", "verdict": "escalate", "reason": "outbound mail",
+ "when": {"class": "egress.network.message"}},
+{"id": "mask-mail", "on": {"class": "egress.network.message"},
+ "detector": "email_pii_redactor"}
+```
+
+A class that does not exist is a load error naming the closest one
+(`unknown class 'egress.netwrk' (did you mean 'egress.network'?)`); like every
+invalid rule, the rule is quarantined and `interlock policy check` exits 1.
+
+**Your own tools** join a class through the policy's `"vocabulary"` section,
+which maps an action name to a class or a list of classes:
+
+```json
+{
+  "version": 1,
+  "vocabulary": {
+    "acme_mailer": "egress.network.message",
+    "crm_push": ["egress.network.http", "write.file"]
+  },
+  "rules": [...]
+}
+```
+
+Every rule that asks about a class now sees `acme_mailer`, and so do the
+built-in egress detectors: `email_pii_redactor` masks addresses out of an
+`acme_mailer` call without being configured for it. A mapping only ever adds a
+tool to a class; it cannot take a built-in one out. A file the policy
+`extends` may carry a `"vocabulary"` too, and the maps are combined. A
+vocabulary that does not parse - an unknown class, a value that is not a class
+or a list of them - fails the whole load, and a reloading guard keeps the
+vocabulary it had along with the rules it had.
+
+A policy's vocabulary belongs to the engine built from it: while that engine
+evaluates, its map is in force for its own rules and the detectors it runs, and
+for nothing else. So compiling a document with `load_policy` - which the linter,
+`interlock cloud` compiles, the console's previews and transcript replays all
+do - never reclassifies a tool for another engine or the rest of the process.
+`load_policy_file`, which loads the running policy, also publishes the file's
+vocabulary process-wide, so a rule built in code outside the engine sees it
+too; it replaces the previous one on every successful load or reload, so
+deleting an entry takes effect on the next reload. `interlock policy check` and
+`interlock policy lint` validate a file's vocabulary without publishing it. A
+signed policy artifact does not carry a vocabulary: a document that declares
+one is refused rather than signed without it.
+
+From code, `interlock.vocabulary.register("acme_mailer", "egress.network.message")`
+does the same for the running process, and `classify_listing(...)` reads an MCP
+`tools/list` result: an explicit `openWorldHint: true` puts the tool in
+`egress.network`, and an explicit `destructiveHint: true` (without
+`readOnlyHint: true`) puts it in `write.delete`. A hint only ever adds scrutiny;
+`readOnlyHint` removes nothing, and an absent hint is not read as its protocol
+default. See the [Python API](../reference/python-api.md#action-vocabulary).
+
+**Tools nobody has classified** are in `unclassified`. This starter rule asks
+a human before any of them runs:
+
+```json
+{"id": "unclassified-escalate", "verdict": "escalate",
+ "reason": "no class for this tool", "when": {"class": "unclassified"}}
+```
+
+It escalates a tool no class names - a new tool, a typo'd name, a tool an MCP
+server just added - and stays quiet for every classified one: `http_post` and
+`Bash` pass it, `frobnicate_widget` waits for an approver. Classify a tool
+(in `"vocabulary"`) and the rule stops asking about it. To see what it would
+catch before you install it, list the unclassified actions your guard has
+already seen:
+
+```bash
+interlock policy classes --receipts audit.jsonl --policy policy.json
+```
+
+It prints each unclassified action with its call count, most frequent first,
+from the receipt log's action names alone. If your host routes protocol
+events such as `mcp.connect` through the engine, they are unclassified too:
+map them in `"vocabulary"` (to `read`, say) before you install the rule.
+
+The coding-agent fetch tools (`WebFetch`, `web_fetch`) are in `egress` but not
+in `egress.network`, so the egress detectors do not scan them and the
+coding-agent pack behaves as before. Map them in `"vocabulary"`
+(`"web_fetch": "egress.network.http"`) to have the detectors read them.
 
 ## Provenance: source to sink
 
@@ -540,7 +664,8 @@ overlay on its own to check it.
 
 `extends` takes a built-in pack (`builtin:coding-agent`) or a path relative to
 this file. `disable` removes inherited rules by id. A `locked` rule can't be
-disabled; the attempt is listed in `quarantined` and the rule stays.
+disabled; the attempt is listed in `quarantined` and the rule stays. A
+`"vocabulary"` in the file you extend is combined with this file's own.
 
 ## Project overlays
 
@@ -564,6 +689,11 @@ whoever controls the repository, which may be the agent itself. So:
   could rewrite the very argument a locked rule inspects. It also can't
   `disable` anything, replace a base rule's id, lock a rule, or widen a list the
   base didn't mark widenable. An overlay that tries is ignored whole.
+- **It can't classify a tool.** An overlay with a `"vocabulary"` is ignored
+  whole: putting a tool in a class takes it out of `unclassified`, which could
+  silence an `unclassified-escalate` rule, and an overlay may only tighten.
+  Map tools in the base policy. An overlay may still add a rule that uses a
+  `class` condition.
 - **Its `tools` entries are local.** An overlay may declare a new action so its
   own rules' argument names type-check, but it may not redefine an action the
   base declares with a different argument list, and no schema it registers

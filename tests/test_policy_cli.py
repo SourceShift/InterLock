@@ -12,6 +12,9 @@ import argparse
 import json
 import sys
 
+import pytest
+
+from interlock import vocabulary
 from interlock.cli import main as cli_main
 from interlock.cli import policy as policy_cli
 from interlock.policy.artifact import (
@@ -271,3 +274,98 @@ def test_no_action_is_a_usage_error(capsys):
     code = policy_cli.run(argparse.Namespace(policy_command=None))
     assert code == 64
     assert "check, lint, show, verify, doctor" in capsys.readouterr().err
+
+
+# --- classes --------------------------------------------------------------
+
+
+@pytest.fixture
+def isolated_vocabulary():
+    # ``--policy`` applies a vocabulary in this process; put the layers back.
+    saved = vocabulary._snapshot()
+    try:
+        yield
+    finally:
+        vocabulary._restore(saved)
+
+
+def _receipt_log(tmp_path, *entries):
+    path = tmp_path / "receipts.jsonl"
+    lines = [json.dumps({"ts": 1.0, "action": action, "phase": phase, "verdict": "ALLOW",
+                         "reason": "", "policy_id": "", "args_digest": "0" * 64,
+                         "principal": "agent"})
+             for action, phase in entries]
+    path.write_text("\n".join(lines + ["not json"]) + "\n", encoding="utf-8")
+    return path
+
+
+def test_classes_prints_the_tree_with_member_counts(capsys):
+    assert cli_main(["policy", "classes"]) == 0
+    out = capsys.readouterr().out
+    lines = {line.split()[0]: line for line in out.splitlines()}
+    assert set(lines) == set(vocabulary.CLASSES)
+    count = len(vocabulary.members("egress.network.message"))
+    assert lines["egress.network.message"].split()[1] == str(count)
+    assert lines["unclassified"].split()[1] == "-"
+    assert "    egress.network.http" in out
+
+
+def test_classes_json_lists_every_class(capsys):
+    assert cli_main(["policy", "classes", "--json"]) == 0
+    rows = {row["id"]: row for row in json.loads(capsys.readouterr().out)["classes"]}
+    assert "send_email" in rows["egress.network.message"]["actions"]
+    assert rows["egress"]["members"] == len(vocabulary.members("egress"))
+    assert rows["unclassified"]["members"] is None
+
+
+def test_classes_of_one_action(capsys):
+    assert cli_main(["policy", "classes", "--action", "gmail.sendMessage"]) == 0
+    assert capsys.readouterr().out.strip() == (
+        "gmail.sendMessage (gmail_send_message): egress, egress.network, "
+        "egress.network.message")
+    assert cli_main(["policy", "classes", "--action", "frobnicate_widget", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "action": "frobnicate_widget", "canonical": "frobnicate_widget",
+        "classes": ["unclassified"]}
+
+
+def test_classes_lists_unclassified_receipts_most_frequent_first(tmp_path, capsys):
+    log = _receipt_log(tmp_path,
+                       ("frobnicate_widget", "call"), ("http_post", "call"),
+                       ("acme.tool", "call"), ("frobnicate_widget", "call"),
+                       ("frobnicate_widget", "result"), ("receipts.dropped", "call"),
+                       ("policy.overlay", "call"), ("acme_tool", "call"))
+    assert cli_main(["policy", "classes", "--receipts", str(log), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["unclassified"] == [{"action": "acme_tool", "calls": 2},
+                                      {"action": "frobnicate_widget", "calls": 2}]
+    assert report["calls"] == 5 and report["bad_lines"] == [9]
+    assert cli_main(["policy", "classes", "--receipts", str(log)]) == 0
+    out = capsys.readouterr().out
+    assert "2 unclassified action(s) in 5 call(s)" in out
+    assert "args_digest" not in out and "0" * 64 not in out
+
+
+def test_classes_applies_a_policy_vocabulary(tmp_path, capsys, isolated_vocabulary):
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"vocabulary": {"acme_tool": "egress.network.message"},
+                                  "rules": []}))
+    log = _receipt_log(tmp_path, ("acme_tool", "call"), ("frobnicate_widget", "call"))
+    assert cli_main(["policy", "classes", "--receipts", str(log), "--policy", str(policy),
+                     "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["unclassified"] == [
+        {"action": "frobnicate_widget", "calls": 1}]
+    assert cli_main(["policy", "classes", "--action", "acme_tool", "--policy", str(policy)]) == 0
+    assert "egress.network.message" in capsys.readouterr().out
+
+
+def test_classes_exit_codes(tmp_path, capsys, isolated_vocabulary):
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"vocabulary": {"x": "egress.netwrk"}}))
+    assert cli_main(["policy", "classes", "--policy", str(bad)]) == 2
+    assert "did you mean 'egress.network'" in capsys.readouterr().err
+    assert cli_main(["policy", "classes", "--receipts", str(tmp_path / "missing.jsonl")]) == 3
+    assert "cannot read" in capsys.readouterr().err
+    assert cli_main(["policy", "classes", "--action", ""]) == 64
+    assert cli_main(["policy", "classes", "--action", "x", "--receipts", "r.jsonl"]) == 64
+    assert "not both" in capsys.readouterr().err

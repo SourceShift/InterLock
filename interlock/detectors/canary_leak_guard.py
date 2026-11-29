@@ -26,19 +26,28 @@ from __future__ import annotations
 
 from typing import Iterable, Optional, Tuple
 
-from ..actions import NODE_EGRESS_ACTIONS, action_matches, canonical_actions
+from ..actions import CanonicalActionSet, action_matches, canonical_actions
 from ..enforce import Decision
 from ..event import SensorEvent
 from ..policy.engine import Rule
+from ..vocabulary import builtin_members, in_class
 
 POLICY_ID = "canary_leak"
 
-# Egress action names this guard recognises. Kept to unambiguous transport
-# verbs so a same-named in-house tool is not shadowed.
-EGRESS_ACTIONS = frozenset({
-    "http_post", "fetch", "request", "send", "upload", "log",
-})
-EGRESS_ACTIONS = canonical_actions(EGRESS_ACTIONS | NODE_EGRESS_ACTIONS)
+# The vocabulary class this guard watches: anything that leaves over the
+# network. Read at evaluate time, so a tool registered later
+# (``vocabulary.register``) or mapped by a policy's ``"vocabulary"`` is covered
+# by a rule that is already built.
+EGRESS_CLASSES = ("egress.network",)
+
+# Watched by name as well: a planted canary written to a log has left the
+# process. Only ``log`` - the rest of the ``egress.sink`` class (a local
+# ``write``) is not this guard's business.
+ALSO_WATCHED = canonical_actions({"log"})
+
+# The built-in members of that class, plus :data:`ALSO_WATCHED`. Informational -
+# for docs, tests and older imports; the rule asks the vocabulary, not this set.
+EGRESS_ACTIONS = CanonicalActionSet(builtin_members(*EGRESS_CLASSES) | ALSO_WATCHED)
 
 # Argument keys that may carry outbound content. Only a str value under one of
 # these is scanned for a canary.
@@ -51,10 +60,11 @@ def canary_leak_guard(canaries: Iterable[str]) -> Rule:
     *canaries* is the set of planted secret strings. Non-str entries, empty
     strings, and ``None`` are ignored, so a caller that accidentally passes an
     unfiltered collection cannot end up blocking all egress. For an action in
-    :data:`EGRESS_ACTIONS`, each str value under a :data:`CONTENT_KEYS` key is
-    checked for any canary as a substring; a hit yields a BLOCK carrying
-    :data:`POLICY_ID`. Otherwise, including a non-egress action and a non-dict
-    ``args``, the rule returns None (no opinion).
+    :data:`EGRESS_CLASSES` or :data:`ALSO_WATCHED`, each str value under a
+    :data:`CONTENT_KEYS` key is checked for any canary as a substring; a hit
+    yields a BLOCK carrying :data:`POLICY_ID`. Otherwise, including a
+    non-egress action and a non-dict ``args``, the rule returns None (no
+    opinion).
     """
     # Materialise once: filter to non-empty str and freeze the lookup for the
     # life of the returned rule.
@@ -65,7 +75,8 @@ def canary_leak_guard(canaries: Iterable[str]) -> Rule:
     def rule(event: SensorEvent) -> Optional[Decision]:
         if not planted:
             return None
-        if not action_matches(getattr(event, "action", None), EGRESS_ACTIONS):
+        action = getattr(event, "action", None)
+        if not (in_class(action, *EGRESS_CLASSES) or action_matches(action, ALSO_WATCHED)):
             return None
 
         args = getattr(event, "args", None)

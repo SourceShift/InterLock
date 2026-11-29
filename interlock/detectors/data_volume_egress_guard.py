@@ -19,19 +19,22 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from ..actions import NODE_EGRESS_ACTIONS, action_matches, canonical_actions
 from ..enforce import Decision
 from ..event import SensorEvent
 from ..policy.engine import Rule
+from ..vocabulary import builtin_members, in_class
 
 POLICY_ID = "data_volume_egress"
 
-# The egress action names this guard recognises. Kept to unambiguous transport
-# verbs so a same-named in-house tool is not shadowed.
-EGRESS_ACTIONS = frozenset({
-    "http_post", "fetch", "request", "send", "upload",
-})
-EGRESS_ACTIONS = canonical_actions(EGRESS_ACTIONS | NODE_EGRESS_ACTIONS)
+# The vocabulary class this guard watches: anything that leaves over the
+# network. Read at evaluate time, so a tool registered later
+# (``vocabulary.register``) or mapped by a policy's ``"vocabulary"`` is covered
+# by a rule that is already built.
+EGRESS_CLASSES = ("egress.network",)
+
+# The built-in members of that class. Informational - for docs, tests and older
+# imports; the rule asks the vocabulary, not this set.
+EGRESS_ACTIONS = builtin_members(*EGRESS_CLASSES)
 
 # Argument keys that may carry outbound content. Only the str value under one
 # of these is measured.
@@ -59,14 +62,14 @@ def _payload_bytes(args: Any) -> int:
 def data_volume_egress_guard(max_bytes: int = DEFAULT_MAX_BYTES) -> Rule:
     """Build a Rule that blocks egress whose outbound payload exceeds *max_bytes*.
 
-    For an action in :data:`EGRESS_ACTIONS`, the payload size is the summed
+    For an action in :data:`EGRESS_CLASSES`, the payload size is the summed
     utf-8 byte length of the str values under :data:`CONTENT_KEYS`. When that
     total is strictly greater than *max_bytes* the rule returns a BLOCK naming
     the byte count; otherwise (including a non-egress action) it returns None.
     """
 
     def rule(event: SensorEvent) -> Optional[Decision]:
-        if not action_matches(getattr(event, "action", None), EGRESS_ACTIONS):
+        if not in_class(getattr(event, "action", None), *EGRESS_CLASSES):
             return None
 
         total = _payload_bytes(getattr(event, "args", None))

@@ -72,6 +72,19 @@ command it would run, so `{"command": "rm", "args": ["-rf", "/"]}` is seen as
 
 ### When your tool names don't match
 
+The egress detectors - the redactors, the destination and volume guards, the
+rate and fan-out limits, `data_egress` - do not keep their own lists of tool
+names. Each asks the shared [action vocabulary](policies.md#classes-and-synonyms)
+whether a call is in its classes (`egress.network`, `egress.sink`,
+`egress.output`), and asks at evaluate time, so a tool classified after the
+detector was built is covered by it. Classifying your tool once covers it for
+every one of them: add `"vocabulary": {"post_to_crm": "egress.network.http"}`
+to your policy, or call
+`interlock.vocabulary.register("post_to_crm", "egress.network.http")` from code.
+`interlock policy classes --action post_to_crm` shows where a tool lands. Each
+module's `EGRESS_ACTIONS` constant is the built-in members of its classes, for
+reference only.
+
 Some detectors let you pass your own names. `network_egress_guard` takes
 `egress_actions=`, `pii_redaction_guard` takes `actions=`, and `execution_guard`
 takes `execution_actions=`. The catalog marks these "Configurable".
