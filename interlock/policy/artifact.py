@@ -263,7 +263,10 @@ def build_documents_engine(documents: Any) -> Optional[Any]:
 
     A document's ``"vocabulary"`` refuses the load for the same reason: only
     the rules are carried into this engine, so the mapping would be dropped
-    and a rule on a class it fills would never fire.
+    and a rule on a class it fills would never fire. So does a tool contract
+    (an action under ``"tools"`` mapped to an object rather than a list of
+    argument names): dropped, it would turn every refusal it makes into an
+    allow. The list form only feeds load-time typo checks and stays accepted.
     """
     from .declarative import load_policy
 
@@ -280,6 +283,14 @@ def build_documents_engine(documents: Any) -> Optional[Any]:
                 "invalid_documents",
                 "document {} declares a 'vocabulary', which a signed artifact "
                 "does not carry".format(index),
+            )
+        tools = document.get("tools")
+        if isinstance(tools, Mapping) and any(
+                isinstance(spec, Mapping) for spec in tools.values()):
+            raise ArtifactError(
+                "invalid_documents",
+                "document {} declares a tool contract under 'tools', which a "
+                "signed artifact does not carry".format(index),
             )
         declared = document.get("rules")
         if declared is None:

@@ -78,9 +78,9 @@ async with stdio_client(server_params) as (read, write):
         await session.call_tool("read_file", {"path": "/etc/passwd"})   # Blocked
 ```
 
-`guard_mcp_session` wraps `call_tool` and nothing else. Connecting, listing
-tools, reading resources, and sampling are not checked unless you check them
-yourself, which the rest of this page shows how to do.
+`guard_mcp_session` wraps `call_tool`, and `list_tools` too when the session
+has one. Connecting, reading resources, and sampling are not checked unless you
+check them yourself, which the rest of this page shows how to do.
 
 ### Guard every session at once
 
@@ -424,6 +424,42 @@ The lease rule never judges `tools/list` events. A listing isn't the use of a
 capability, so the two rules can share one engine without a lease for the
 listing itself.
 
+## The server's own contracts
+
+A server declares the shape of its own tools: an `inputSchema` for the
+arguments, and an `outputSchema` for the result. Those schemas are the
+contract the server itself promises to keep, so a session can check a call
+against them without the operator writing anything.
+
+`guard_mcp_session` wraps `list_tools` when the session has one (sync or
+async). Every listing passes through unchanged - never altered, dropped or
+held - and on the way it is classified by
+`interlock.vocabulary.classify_listing` (the explicit `openWorldHint` and
+`destructiveHint` hints) and each tool's `inputSchema` and `outputSchema` is
+registered as that server's contract, keyed by the session's `origin`, so one
+server cannot replace another's.
+
+`contracts=` says what happens to a call, or a result, that breaks the
+server's own contract:
+
+| Value | What happens |
+|---|---|
+| `"block"` (default) | The call, or the result, is refused |
+| `"monitor"` | The would-be refusal is recorded as an observed receipt, and the call passes through |
+| `"off"` | Nothing is registered: the server's schemas are not contracts at all |
+
+An operator's contract wins over the server's. A policy that declares a
+contract for the same action, or one registered in code with
+`interlock.register_contract(...)`, is the contract in force; the server's
+applies to the actions nothing else covers. The `tool_contract_guard` rule
+enforces the operator's - a policy with a contract installs it for you - and
+the session enforces the server's.
+
+A server's patterns are never run. Its schemas are checked with `pattern`
+skipped, because a hostile regex could hang the process, and a schema that
+cannot be read is ignored rather than enforced. A listing that is not a
+listing, or that names more than 1 024 tools, registers nothing.
+
 ## Make approvals expire
 
 A one-time "yes" from a review three months ago shouldn't still be in force
@@ -597,8 +633,9 @@ earlier rule blocks a call, that call isn't counted.
 
 ## Limits
 
-- **Only `call_tool` is wrapped.** Connecting, listing, resource reads, and
-  sampling are checked only where you call `enforce_tool_call` yourself.
+- **Only `call_tool` is checked.** `list_tools` is wrapped too, but the listing
+  is only classified and registered, never refused. Connecting, resource reads,
+  and sampling are checked only where you call `enforce_tool_call` yourself.
 - **Only the text of an SDK result is read.** Images and embedded resources in
   a `CallToolResult` aren't scanned, and a result rewrite replaces the whole
   object.

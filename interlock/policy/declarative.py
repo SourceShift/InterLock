@@ -91,6 +91,33 @@ asks for approval before any action no layer names - a new tool, a typo'd
 name, a tool an MCP server just added - and stays quiet for every classified
 one.
 
+**Tool contracts.** Under ``"tools"``, an action maps either to the list of
+its argument names (for the load-time typo check below) or to a *contract*:
+the shape its arguments and its result must have, in the closed JSON-Schema
+subset of :mod:`interlock.contracts`::
+
+    "tools": {"issue_refund": {
+        "input": {"type": "object", "additionalProperties": false,
+                  "required": ["refund_id", "amount"],
+                  "properties": {"refund_id": {"type": "string", "pattern": "^RF-[0-9]{8}$"},
+                                 "amount": {"type": "number", "exclusiveMinimum": 0,
+                                            "maximum": 500}}},
+        "output": {"type": "object"},
+        "on_violation": "block"}}
+
+A contract's ``input.properties`` names feed the typo check exactly as the
+list form does. A policy with at least one contract installs
+:func:`~interlock.detectors.tool_contract_guard.tool_contract_guard` itself,
+as the rules ``tool-contract`` (calls) and ``tool-contract.result``
+(results), ahead of its own rules: writing the contract is enough to enforce
+it, and both ids are reserved in such a policy. A schema the validator cannot
+read fails the load. Like the vocabulary, the contracts belong to the engine
+(:attr:`DeclarativeEngine.contracts`) and are in force only while it
+evaluates, and they are never published: no load, check or preview changes
+another engine's contracts. A file it ``"extends"`` may declare contracts too,
+but two documents may not declare different ones for one action. A signed
+artifact does not carry contracts and refuses a document that declares one.
+
 **Guardrails** (learned the hard way by tools that ship rules as data):
 
 - *Typos fail at load.* An unknown event field, operator or key is an error
@@ -108,10 +135,11 @@ one.
   add blocking or escalating rules and may widen lists a base rule names in
   ``"widenable"``; it may not disable, replace or relax anything, may not
   rewrite (no ``"set"`` or ``"modify"`` and no detector rules, whose verdicts
-  are not known at load time), may not redefine or persist a tool schema, and
-  may not declare a ``"vocabulary"``: classifying a tool takes it out of
-  ``unclassified``, which could silence an escalation. It is ignored until
-  trusted by content hash (see :mod:`interlock.policy.trust`).
+  are not known at load time), may not redefine or persist a tool schema, may
+  not declare a tool contract, and may not declare a ``"vocabulary"``:
+  classifying a tool takes it out of ``unclassified``, which could silence an
+  escalation. It is ignored until trusted by content hash (see
+  :mod:`interlock.policy.trust`).
 
 The combining logic is the engine's and is not configurable: a BLOCK wins, an
 ESCALATE waits for no-block, rewrites compose.
@@ -134,6 +162,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from .. import contracts as _contracts
 from .. import vocabulary
 from ..actions import canonical_action, canonical_actions, command_values
 from ..enforce import MAX_REMEDIATION, Decision, Verdict
@@ -176,6 +205,10 @@ _OVERLAY_KEYS = frozenset({"version", "name", "description", "rules", "widen", "
 #: Longest regex a ``matches`` condition may use, and the longest string it scans.
 MAX_PATTERN = 512
 MAX_SCAN = 64 * 1024
+
+#: The ids of the rules a policy with a tool contract installs: the call-side
+#: and the result-side check. Reserved in such a policy.
+CONTRACT_RULE_IDS: Tuple[str, str] = ("tool-contract", "tool-contract.result")
 
 #: Known argument names per action. Conditions on these actions are checked
 #: against them at load. Adapters and policy files can add more.
@@ -276,7 +309,9 @@ class DeclarativeEngine(PolicyEngine):
     ``quarantined`` lists ``"rule-id: why"`` for every rule skipped as invalid.
     ``overlays`` reports each overlay considered and whether it was applied.
     ``epoch`` hashes the effective documents, so it is stable across processes
-    for the same files.
+    for the same files. ``vocabulary`` and ``contracts`` are the documents'
+    action vocabulary and tool contracts, in force while this engine
+    evaluates and only then.
     """
 
     def __init__(self, rules: Sequence[Rule], *, documents: Sequence[Mapping[str, Any]],
@@ -285,7 +320,8 @@ class DeclarativeEngine(PolicyEngine):
                  loader: Optional[Callable[[], "DeclarativeEngine"]] = None,
                  watch: Optional[float] = None, files: Sequence[str] = (),
                  shadow_rules: Sequence[Rule] = (),
-                 vocabulary_layer: Optional[Mapping[str, Any]] = None) -> None:
+                 vocabulary_layer: Optional[Mapping[str, Any]] = None,
+                 contracts_layer: Optional[Mapping[str, Any]] = None) -> None:
         super().__init__(list(rules))
         #: Rules installed through ``add_rule``. They are part of the running
         #: policy, not of a document, so a reload re-appends them after the
@@ -303,6 +339,7 @@ class DeclarativeEngine(PolicyEngine):
         self._checked = time.monotonic()
         self._content_epoch = _content_epoch(self.documents)
         self._set_vocabulary(vocabulary_layer)
+        self._set_contracts(contracts_layer)
         # Shadow rules (``"mode": "shadow"``, set by the mesh subscriber for a
         # rule inside its monitor window) are evaluated after the real decision
         # and never change it. What they would have decided is logged, counted
@@ -329,6 +366,11 @@ class DeclarativeEngine(PolicyEngine):
         """
         from . import native as native_policy
 
+        if self.contracts:
+            # The native plan is built from the documents' rules, and the
+            # contract rules are not among them: it would skip the contracts.
+            self._native_plan = None
+            return
         self._native_plan = native_policy.build(self) if native_policy.enabled() else None
 
     def _set_vocabulary(self, layer: Optional[Mapping[str, Any]]) -> None:
@@ -336,6 +378,13 @@ class DeclarativeEngine(PolicyEngine):
         #: none). In force while this engine evaluates, and only then.
         self.vocabulary: Dict[str, FrozenSet[str]] = dict(vocabulary.compile_layer(layer)) if layer else {}
         self._vocabulary_index = vocabulary.closed(self.vocabulary)
+
+    def _set_contracts(self, layer: Optional[Mapping[str, Any]]) -> None:
+        #: The documents' tool contracts, canonical action ->
+        #: :class:`~interlock.contracts.Contract` ({} for none). In force while
+        #: this engine evaluates, and only then; never published.
+        self._contracts_index = _contracts.closed(layer)
+        self.contracts: Dict[str, Any] = dict(self._contracts_index)
 
     @property
     def epoch(self) -> str:  # type: ignore[override]
@@ -370,6 +419,8 @@ class DeclarativeEngine(PolicyEngine):
         self._content_epoch = fresh._content_epoch
         self.vocabulary = fresh.vocabulary
         self._vocabulary_index = fresh._vocabulary_index
+        self.contracts = fresh.contracts
+        self._contracts_index = fresh._contracts_index
         self._files = list(fresh._files) or self._files
         self._stamps = _stamps(self._files)
         self.reload_at = fresh.reload_at
@@ -396,11 +447,14 @@ class DeclarativeEngine(PolicyEngine):
         # This policy's vocabulary is the engine layer for this evaluation, and
         # replaces any outer one: the policy evaluating is the one whose map
         # counts. Entered after the reload check, so a reload's map applies to
-        # the event that triggered it.
+        # the event that triggered it. Its tool contracts are the contracts'
+        # policy layer the same way.
         token = vocabulary._enter(self._vocabulary_index)
+        held = _contracts._enter(self._contracts_index)
         try:
             return self._evaluate(event)
         finally:
+            _contracts._exit(held)
             vocabulary._exit(token)
 
     def _evaluate(self, event: SensorEvent) -> Decision:
@@ -512,6 +566,10 @@ def load_policy(doc: Mapping[str, Any], *, source: str = "<policy>",
     a parity check can load any document without reclassifying a tool for
     anyone else. :func:`load_policy_file` - the running policy - also publishes
     it process-wide.
+
+    Tool contracts (the contract form of ``"tools"``) are kept on the engine
+    the same way (:attr:`DeclarativeEngine.contracts`), and no load ever
+    publishes them, :func:`load_policy_file` included.
     """
     return _load_policy(doc, source=source, overlays=overlays, base_dir=base_dir,
                         publish=False)
@@ -528,6 +586,10 @@ def _load_policy(doc: Mapping[str, Any], *, source: str,
             documents, rules, quarantined, locked = _compile_with_extends(
                 doc, source, base_dir, depth=0)
             declared = _policy_vocabulary(documents)
+            contracts = _policy_contracts(documents)
+            if contracts:
+                # Before the overlays, so none can replace or widen them.
+                rules, quarantined, locked = _with_contract_rules(rules, quarantined, locked)
             applied: List[Tuple[str, str]] = []
             for name, overlay in overlays:
                 try:
@@ -543,7 +605,7 @@ def _load_policy(doc: Mapping[str, Any], *, source: str,
             shadow = [r.rule for r in rules if r.shadow]
             engine = DeclarativeEngine(compiled, documents=documents, quarantined=quarantined,
                                        locked=locked, overlays=applied, shadow_rules=shadow,
-                                       vocabulary_layer=declared)
+                                       vocabulary_layer=declared, contracts_layer=contracts)
             # Last, once nothing can fail: a load that raised above leaves the
             # previous policy layer in force.
             if publish:
@@ -741,6 +803,56 @@ def _policy_vocabulary(documents: Sequence[Mapping[str, Any]]) -> Optional[Dict[
     return merged
 
 
+def _policy_contracts(documents: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Every document's tool contracts, canonical action -> compiled contract,
+    parent first. A contract that cannot be read fails the whole load, and so
+    do two documents declaring different contracts for one action: a file that
+    extends another must not quietly loosen its contract."""
+    merged: Dict[str, Any] = {}
+    raw: Dict[str, Tuple[Any, str]] = {}
+    for document in documents:
+        tools = document.get("tools")
+        if not isinstance(tools, Mapping):
+            continue
+        where = str(document.get("source", "<policy>"))
+        for action, spec in tools.items():
+            if not isinstance(spec, Mapping):
+                continue
+            try:
+                contract = _contracts.compile_contract(action, spec, layer="policy", source=where)
+            except ValueError as exc:
+                raise PolicyError("tools[{!r}]: {}".format(action, exc), where) from None
+            earlier = raw.get(contract.action)
+            if earlier is not None and earlier[0] != spec:
+                raise PolicyError(
+                    "tools[{!r}]: {} already declares a different contract for this "
+                    "action".format(action, earlier[1]), where)
+            merged[contract.action] = contract
+            raw[contract.action] = (copy.deepcopy(dict(spec)), where)
+    return merged
+
+
+def _with_contract_rules(rules: List["_Compiled"], quarantined: List[str],
+                         locked: List[str]) -> Tuple[List["_Compiled"], List[str], List[str]]:
+    """Put the two contract rules first, quarantining a rule that took an id
+    reserved for them."""
+    from ..detectors.tool_contract_guard import tool_contract_guard  # local: hooks import lazily
+
+    kept: List[_Compiled] = []
+    for compiled in rules:
+        if compiled.id in CONTRACT_RULE_IDS:
+            quarantined = quarantined + ["{}: this id is reserved for the rule a tool contract "
+                                         "installs".format(compiled.id)]
+            locked = [rule_id for rule_id in locked if rule_id != compiled.id]
+            continue
+        kept.append(compiled)
+    installed = []
+    for rule_id, phase in zip(CONTRACT_RULE_IDS, ("call", "result")):
+        raw = {"id": rule_id, "detector": "tool_contract_guard", "with": {"phase": phase}}
+        installed.append(_finish(rule_id, tool_contract_guard(phase), raw, False, "enforce", None))
+    return installed + kept, quarantined, locked
+
+
 def _resolve_extends(parent: Any, source: str, base_dir: Optional[str]) -> Tuple[Mapping[str, Any], str, Optional[str]]:
     if not isinstance(parent, str) or not parent:
         raise PolicyError("'extends' must be a policy name or path", source)
@@ -767,13 +879,23 @@ def _resolve_extends(parent: Any, source: str, base_dir: Optional[str]) -> Tuple
 
 
 def _register_tools(tools: Any, source: str) -> None:
+    """Register each action's argument names for the typo check: the list
+    form's names, or a contract's ``input.properties`` names. A contract
+    itself is compiled by :func:`_policy_contracts`."""
     if tools is None:
         return
     if not isinstance(tools, dict):
-        raise PolicyError("'tools' must map an action to its argument names", source)
+        raise PolicyError("'tools' must map an action to its argument names or a contract", source)
     for action, names in tools.items():
+        if isinstance(names, dict):
+            schema = names.get("input")
+            properties = schema.get("properties") if isinstance(schema, dict) else None
+            if isinstance(properties, dict):
+                register_tool_schema(action, [n for n in properties if isinstance(n, str)])
+            continue
         if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
-            raise PolicyError("tools[{!r}] must be a list of argument names".format(action), source)
+            raise PolicyError("tools[{!r}] must be a list of argument names or a contract "
+                              "object".format(action), source)
         register_tool_schema(action, names)
 
 
@@ -792,6 +914,11 @@ def _overlay_tool_schemas(tools: Any, name: str) -> Dict[str, FrozenSet[str]]:
         raise PolicyError("'tools' must map an action to its argument names", name)
     new: Dict[str, FrozenSet[str]] = {}
     for action, names in tools.items():
+        if isinstance(names, Mapping):
+            raise PolicyError(
+                "an overlay may not declare a tool contract (tools[{!r}]): a contract "
+                "decides what a call may carry, and an overlay may only add blocking or "
+                "escalating rules; declare it in the base policy".format(action), name)
         if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
             raise PolicyError("tools[{!r}] must be a list of argument names".format(action), name)
         declared = frozenset(names)
@@ -1665,7 +1792,9 @@ def check_policy_file(path: str, *, overlays: Sequence[str] = (), trust: Any = N
 
     Inspection only: the file's ``"vocabulary"`` is validated but never
     published to the process-wide policy layer, so checking a file leaves the
-    running policy's classes as they were."""
+    running policy's classes as they were. Its tool contracts are validated
+    and stay on the inspected engine, so the running policy's contracts are
+    untouched too."""
     engine = _load_policy_file(path, overlays=overlays, trust=trust, watch=None,
                                publish=False)
     return {

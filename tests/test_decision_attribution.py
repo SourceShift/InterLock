@@ -132,6 +132,18 @@ def _mismatched_skill_rule():
         pins={"reviewed-skill": "0" * 64}, roots=[root])
 
 
+def _contract_rule():
+    """A tool contract's guard: the contract is registered first, so the rule
+    has one to enforce. The registry is restored by the ``case`` fixture.
+    """
+    from interlock import contracts
+    contracts.register_contract(
+        "issue_refund",
+        input={"type": "object",
+               "properties": {"refund_id": {"type": "string", "pattern": "^RF-[0-9]{8}$"}}})
+    return dmod("tool_contract_guard").tool_contract_guard()
+
+
 # One row per detector module that populates attributed_to. Fields:
 # (module stem, rule factory, action, args, expected attributed_to, verdict).
 CASES = [
@@ -427,6 +439,9 @@ CASES = [
     # --- skill activation: the skill name is the argument; the files are checked
     ("skill_digest_guard", _mismatched_skill_rule,
      "Skill", {"skill": "reviewed-skill"}, "skill", Verdict.BLOCK),
+    # --- tool contracts: the argument that broke the shape is named --------
+    ("tool_contract_guard", _contract_rule,
+     "issue_refund", {"refund_id": "RF-1"}, "refund_id", Verdict.BLOCK),
 ]
 
 
@@ -442,11 +457,16 @@ def _pinned_rule(module_stem):
 def case(request):
     stem = request.param
     row = next(c for c in CASES if c[0] == stem)
+    # A factory may register something process-wide (a tool contract, say):
+    # put it back the way it was, so one case cannot decide another.
+    from interlock import contracts
+    state = contracts._snapshot()
     if stem == "mcp_tool_pinning":
         rule = _pinned_rule(stem)
     else:
         rule = row[1]()
-    return stem, rule, row[2], row[3], row[4], row[5]
+    yield stem, rule, row[2], row[3], row[4], row[5]
+    contracts._restore(state)
 
 
 def test_guard_path_attributes_every_non_allow_decision(case, caplog):

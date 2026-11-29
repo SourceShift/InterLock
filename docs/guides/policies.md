@@ -257,6 +257,90 @@ in `egress.network`, so the egress detectors do not scan them and the
 coding-agent pack behaves as before. Map them in `"vocabulary"`
 (`"web_fetch": "egress.network.http"`) to have the detectors read them.
 
+## Tool contracts
+
+A **tool contract** states the shape a tool's arguments and its result must
+have. A model hallucinates arguments — a `refund_id` in the wrong format, a
+negative amount, an `is_admin` nobody asked for — and a tool returns the wrong
+shape, or ten thousand rows. A contract refuses a call, or a result, that does
+not fit it. It never allows anything: a value that fits is simply not refused.
+
+Under `"tools"`, an action maps either to the list of its argument names (the
+typo check below) or to a contract object:
+
+```json
+{
+  "version": 1,
+  "rules": [],
+  "tools": {
+    "issue_refund": {
+      "input": {"type": "object", "additionalProperties": false,
+                "required": ["refund_id", "amount"],
+                "properties": {"refund_id": {"type": "string", "pattern": "^RF-[0-9]{8}$"},
+                               "amount": {"type": "number", "exclusiveMinimum": 0,
+                                          "maximum": 500}}},
+      "output": {"type": "object", "properties": {"status": {"type": "string"}}},
+      "on_violation": "block"
+    }
+  }
+}
+```
+
+`input` is the shape the call's arguments must have, `output` the shape its
+result must have. Both are optional, as is `on_violation`.
+
+**Writing a contract is enough to enforce it.** A policy with at least one
+contract installs the [`tool_contract_guard`](../reference/detectors.md)
+detector itself, as the rules `tool-contract` (calls) and
+`tool-contract.result` (results). Both ids are reserved in such a policy: a
+rule of your own with one of them is quarantined.
+
+The schema is a closed subset of JSON Schema, so what a contract enforces is
+exactly what is written down: `type` (`string`, `number`, `integer`,
+`boolean`, `array`, `object`, `null`, or a list of them — `true` and `false`
+are not integers or numbers), `enum`, `const`, `pattern`, `minLength`,
+`maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`,
+`minItems`, `maxItems`, `items`, `properties`, `required` and
+`additionalProperties` (a boolean or a schema). Any other keyword — `$ref`,
+`format`, `oneOf` — is **not checked**, so a contract that leans on one of
+them enforces less than it looks like it does. Next to `patternProperties`,
+`additionalProperties` is not checked either, since which fields are extra
+depends on the patterns.
+
+`on_violation` says what a violation becomes:
+
+| Value | What happens |
+|---|---|
+| `block` (default) | The call, or the result, is refused |
+| `escalate` | A human decides ([approvals](approvals.md)) |
+| `modify` | The fields `additionalProperties: false` does not allow are dropped and the call is kept (call phase only); every other violation blocks. The drop is applied after the whole policy has judged the call, so another rule in the same evaluation still sees the field it is about to lose (`mass_assignment_guard` still sees an `is_admin` the contract will drop): that can only make the verdict stricter |
+
+A `modify` rewrite needs a call site that can remove an argument, which the
+MCP path and `enforce_tool_call` have; where it does not, the call is refused
+instead of rewritten.
+
+A contract's `input.properties` names feed the load-time argument-name typo
+check, exactly as the list form does: a rule scoped to the action with `"on"`
+that reads `{"arg": "refund"}` is quarantined, naming the arguments the tool
+takes.
+
+Contracts belong to the engine built from the document, and are in force only
+while that engine evaluates. So compiling a document with `load_policy` — which
+the linter, the console's previews and transcript replays all do — never
+changes another engine's contracts, and `interlock policy check` of a second
+file leaves the running policy's contracts exactly as they were.
+
+Two things fail rather than pass quietly: a schema the validator cannot read
+fails the whole load, and an overlay may not declare a contract (an overlay may
+only add blocking or escalating rules, and a contract decides what a call may
+carry). A signed policy artifact does not carry contracts either: a document
+that declares one is refused with an `ArtifactError` rather than signed
+without it.
+
+From code, `interlock.register_contract(...)` puts the same contract in force
+for the running process, and the `tool_contract_guard` rule enforces it; see
+the [Python API](../reference/python-api.md#tool-contracts).
+
 ## Provenance: source to sink
 
 A flat `arg` condition judges the text; it cannot tell a URL the user typed

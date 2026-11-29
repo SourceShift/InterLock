@@ -4,7 +4,7 @@ Every public name you can import, with its real signature. Use this page to look
 things up. To learn how the pieces fit together, start with
 [concepts](../concepts.md) and the guides linked from each section.
 
-Everything up to and including the [action vocabulary](#action-vocabulary) is
+Everything up to and including the [tool contracts](#tool-contracts) is
 importable straight from `interlock`.
 Scopes, receipts, the sandbox, and the testing helpers live in subpackages, and
 each section says which one.
@@ -25,6 +25,8 @@ each section says which one.
   `current_principal`, `current_parent_principal`, `set_principal`
 - [Action vocabulary](#action-vocabulary): `vocabulary`, `classes_of`,
   `in_class`, `members`, `register`, `classify_listing`
+- [Tool contracts](#tool-contracts): `validate`, `Violation`, `unchecked`,
+  `register_contract`
 - [Scopes](#scopes-interlockpolicy): `interlock.policy`
 - [Receipts](#receipts-interlocksink-and-interlockreceipt): `interlock.sink`,
   `interlock.receipt`
@@ -223,7 +225,7 @@ is ever blocked or rewritten.
 
 ```python
 guard_mcp_session(session, *, engine=None, enforcement="blocking", principal=None,
-                  origin=None, schemas=None, original=None) -> Any
+                  origin=None, schemas=None, original=None, contracts="block") -> Any
 ```
 
 `original` is the unguarded `call_tool` to delegate to; it exists for
@@ -245,6 +247,7 @@ positional and keyword arguments to `call_tool` are passed through untouched.
 |---|---|
 | `origin` | The server this session talks to. Added to every call as the `__origin__` label the MCP trust detectors read (`mcp_trust_registry`, `mcp_capability_lease`, `mcp_server_attestation`). |
 | `schemas` | `{tool_name: schema_string}`: the schema the server declared for each tool. Added as the `__schema__` label that `mcp_tool_pinning` checks. |
+| `contracts` | What happens to a call, or a result, that breaks the server's own contract: `"block"` refuses it, `"monitor"` records the would-be refusal and lets it through, `"off"` registers no contract at all. |
 
 Labels are facts about a call, so only your code may set them. Before the check,
 the wrapper **drops any `TRUST_LABELS` key from the arguments the caller passed**
@@ -271,7 +274,12 @@ print(asyncio.run(github.call_tool("create_issue", {"title": "Bug", "__origin__"
 # -> {'sent': {'title': 'Bug'}}     the spoofed label was dropped, and so was the real one
 ```
 
-Only `call_tool` is wrapped. Connecting, listing tools, reading resources, and
+Only `call_tool` is judged by the policy. When the session has a `list_tools`,
+it is wrapped too: every listing passes through unchanged, is classified by
+[`classify_listing`](#classify_listing), and each tool's `inputSchema` and
+`outputSchema` is registered as that server's contract, so `contracts="block"`
+refuses a call or a result that breaks it (see
+[tool contracts](#tool-contracts)). Connecting, reading resources, and
 sampling are not intercepted. The MCP trust detectors that act on those events
 need you to send them yourself (see the [MCP guide](../guides/mcp.md)).
 `mcp_capability_lease` never refuses a `tools/list` listing event, so it can share
@@ -982,6 +990,104 @@ with vocabulary.scoped(engine.vocabulary):
 `vocabulary.closed(mapping)` returns the validated map with every class's
 ancestors added, the form the engine keeps; `replace_policy_layer(mapping)`
 publishes a map process-wide, as `load_policy_file` does.
+
+---
+
+## Tool contracts
+
+Guide: [tool contracts](../guides/policies.md#tool-contracts).
+
+`interlock.contracts` states the shape a tool's arguments and its result must
+have, in a closed subset of JSON Schema, and refuses a value that does not fit
+it. A contract never allows anything: a value that fits is simply not refused.
+
+The keywords `validate` checks are `type` (`string`, `number`, `integer`,
+`boolean`, `array`, `object`, `null`, or a list of them), `enum`, `const`,
+`pattern`, `minLength`, `maxLength`, `minimum`, `maximum`,
+`exclusiveMinimum`, `exclusiveMaximum`, `minItems`, `maxItems`, `items`,
+`properties`, `required` and `additionalProperties` (a boolean or a schema).
+Every other keyword (`$ref`, `format`, `oneOf` ...) is not checked; the
+annotations (`title`, `description`, ...) constrain nothing and are not
+reported.
+Next to `patternProperties`, `additionalProperties` is not checked either:
+which fields are extra depends on the patterns.
+
+### `validate`
+
+```python
+validate(schema, value, *, trust_patterns=True) -> List[Violation]
+```
+
+Checks `value` against `schema` and returns what it found; an empty list means
+the value conforms. A schema that cannot be read - not an object, or a keyword
+with a value of the wrong kind - is one violation with the keyword
+`"schema"`, so a broken contract refuses rather than passes.
+`trust_patterns=False` skips every `pattern`, for a schema from a source that
+must not run a regex here. Never raises.
+
+```python
+from interlock import validate
+
+schema = {"type": "object", "required": ["refund_id"],
+          "properties": {"refund_id": {"type": "string", "pattern": "^RF-[0-9]{8}$"}}}
+problems = validate(schema, {"refund_id": "RF-12345678"})
+assert problems == []
+problems = validate(schema, {"refund_id": "nope"})
+assert problems[0].keyword == "pattern"
+```
+
+### `Violation`
+
+```python
+Violation(path, keyword, message)
+```
+
+One way a value does not fit a schema.
+
+| Field | Meaning |
+|---|---|
+| `path` | Where the value is: `""` is the value itself, `"address.city"`, `"rows[3]"` |
+| `keyword` | The rule it broke: `"type"`, `"pattern"`, `"additionalProperties"`, ... |
+| `message` | One line naming the path and the rule, never a string value: `"refund_id: does not match the required pattern"` |
+
+### `unchecked`
+
+```python
+unchecked(schema, *, trust_patterns=True) -> FrozenSet[str]
+```
+
+The keywords in `schema` that `validate` does not check: every keyword outside
+the subset above, at any depth, `pattern` when `trust_patterns` is False, and
+a keyword whose value cannot be read. The annotations are not listed. A value
+that is not a schema has no keywords and returns an empty set. Never raises.
+
+### `register_contract`
+
+```python
+register_contract(action, input=None, output=None, on_violation="block", source="api") -> Contract
+```
+
+Puts a contract for `action` in the API layer, replacing any there. `input` is
+the schema a call's arguments must fit, `output` the one its result must fit;
+`on_violation` is `"block"`, `"escalate"` or `"modify"`; `source` is a label
+kept on the contract, saying who registered it. An API contract wins over a
+server's for the same action, and a policy's wins over it.
+
+It is enforced by the `tool_contract_guard` detector: install that rule, or
+declare the contract in a policy file and it is installed for you. Raises
+`ValueError` for an empty action name, an unknown `on_violation` or a schema
+that cannot be read.
+
+```python
+from interlock import PolicyEngine, register_contract
+from interlock.detectors.tool_contract_guard import tool_contract_guard
+
+schema = {"type": "object", "additionalProperties": False,
+          "required": ["refund_id"],
+          "properties": {"refund_id": {"type": "string", "pattern": "^RF-[0-9]{8}$"}}}
+contract = register_contract("issue_refund", input=schema, source="billing")
+engine = PolicyEngine([tool_contract_guard()])   # the rule that enforces it
+```
 
 ---
 

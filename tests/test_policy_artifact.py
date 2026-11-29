@@ -215,6 +215,39 @@ def test_a_document_vocabulary_refuses_the_load():
     assert "'vocabulary'" in str(exc.value)
 
 
+def test_a_document_tool_contract_refuses_the_load():
+    # A tool contract states what a call may carry, and only the rules reach
+    # the artifact's engine: dropped, it would turn every refusal it makes
+    # into an allow. Refuse instead.
+    contracted = [{"version": 1,
+                   "tools": {"acme_refund": {"input": {
+                       "type": "object",
+                       "required": ["refund_id"],
+                       "properties": {"refund_id": {"type": "string"}}}}},
+                   "rules": [{"id": "no-refund", "verdict": "block",
+                              "reason": "no refunds",
+                              "when": {"action": "acme_refund"}}]}]
+    with pytest.raises(ArtifactError) as exc:
+        load_artifact(_raw(seal_artifact(_body(documents=contracted))))
+    assert exc.value.code == "invalid_documents"
+    assert "'tools'" in str(exc.value)
+
+
+def test_a_document_tool_argument_list_is_still_accepted():
+    # The list form is only load-time typo data - which arguments a tool
+    # takes - not a contract: it decides nothing at runtime, so it is
+    # harmless and the artifact still loads and decides.
+    from interlock.event import SensorEvent
+
+    listed = [{"version": 1,
+               "tools": {"shell": ["command"]},
+               "rules": _DOCUMENT_ONLY[0]["rules"]}]
+    policy = load_artifact(_raw(seal_artifact(_body(documents=listed))))
+
+    decision = policy.evaluate(SensorEvent("shell", {"command": "rm -rf /"}))
+    assert (decision.verdict.name, decision.policy_id) == ("BLOCK", "deny-rm-rf")
+
+
 def test_module_pin_mismatch_is_refused():
     with pytest.raises(ArtifactError) as exc:
         load_artifact(_raw(_scoped()), module="somewhere.else:templates")

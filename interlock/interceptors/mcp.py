@@ -21,15 +21,18 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import secrets
 import logging
 import time
 from dataclasses import replace
 from typing import Any, Callable, Dict, Mapping, Optional
 
+from .. import contracts as _contracts
+from .. import vocabulary as _vocabulary
 from .._runtime import get_engine
 from ..context import current_parent_principal, current_principal, current_span
 from ..credentials import scrub, substitute_call
-from ..enforce import Verdict
+from ..enforce import Blocked, Decision, Verdict
 from ..event import TRUST_LABELS as TRUST_LABELS  # re-exported for integrations
 from ..event import (
     SensorEvent,
@@ -64,7 +67,8 @@ def enforce_tool_call(
     """Decide on one tool call and enforce the verdict before it runs.
 
     Returns the arguments to actually use: unchanged on ALLOW, rewritten on
-    MODIFY (``modified_args`` merged in). Raises :class:`Blocked` on BLOCK under
+    MODIFY (``modified_args`` merged in, and any top-level argument a tool
+    contract's rewrite drops removed). Raises :class:`Blocked` on BLOCK under
     the default ``enforcement="blocking"``. An ESCALATE proceeds only if the
     installed approver approves this exact call, else raises
     :class:`NotApproved`. Under ``enforcement="monitor"`` it records the
@@ -110,14 +114,23 @@ def enforce_tool_call(
     )
     active = engine or get_engine()
     started = time.perf_counter()
-    decision = active.evaluate(event)
+    # This site removes an argument a contract's rewrite drops (below), so the
+    # contract guard may drop one here rather than refuse the call.
+    with _contracts.site(event.args, can_drop=True):
+        decision = active.evaluate(event)
     elapsed_us = int((time.perf_counter() - started) * 1_000_000)
     # The receipt digests the arguments the caller passed, not the rewritten
     # ones.
     outcome = settle(event, decision, engine=active, enforcement=enforcement,
                      elapsed_us=elapsed_us, site="mcp ")
     if outcome.verdict == Verdict.MODIFY and outcome.modified_args:
-        args.update(outcome.modified_args)
+        rewrite = dict(outcome.modified_args)
+        dropped = rewrite.pop(_contracts.DROP_ARGS, None)
+        args.update(rewrite)
+        if isinstance(dropped, (list, tuple)):
+            for name in dropped:
+                if isinstance(name, str):
+                    args.pop(name, None)
     # The call is permitted: what its arguments carried, its result inherits.
     # A refused call raised above, so it never holds a slot.
     get_tracker().remember_call(call_id, event.origins, span_id=span_id)
@@ -197,7 +210,10 @@ def _enforce_result(
     )
     active = engine or get_engine()
     started = time.perf_counter()
-    decision = active.evaluate(event)
+    # An output contract describes the value the tool returned, which the
+    # payload shape cannot always show (a list of strings is joined into one).
+    with _contracts.site(event.args, result=result):
+        decision = active.evaluate(event)
     elapsed_us = int((time.perf_counter() - started) * 1_000_000)
     if default_policy_id and decision.verdict != Verdict.ALLOW and not decision.policy_id:
         decision = replace(decision, policy_id=default_policy_id)
@@ -238,6 +254,7 @@ def guard_mcp_session(
     origin: Optional[str] = None,
     schemas: Optional[Mapping[str, str]] = None,
     original: Optional[Callable[..., Any]] = None,
+    contracts: str = "block",
 ) -> Any:
     """Wrap an MCP client session so every ``call_tool`` is guarded in-process.
 
@@ -266,13 +283,36 @@ def guard_mcp_session(
     the caller passes is dropped first - those arguments usually come from the
     model, and a label it wrote would let it claim to be a trusted server.
     Labels are added only for the policy check and are never sent to the server.
+
+    When the session has ``list_tools`` (sync or async), it is wrapped too.
+    Every listing passes through unchanged - never altered, dropped or held -
+    and on the way it is classified by
+    :func:`interlock.vocabulary.classify_listing`, and each tool's
+    ``inputSchema`` / ``outputSchema`` is registered as that server's contract
+    (:func:`interlock.contracts.register_listing`, patterns never run, keyed by
+    ``origin``). ``contracts`` says what happens to a call or a result that
+    breaks the server's own contract: ``"block"`` refuses it, ``"monitor"``
+    records the would-be refusal as an observed receipt and lets it through,
+    and ``"off"`` registers no contract at all. A policy's or an API contract
+    for the same action wins over the server's; the policy guard enforces
+    those. A malformed listing registers nothing.
     """
+    if contracts not in ("block", "monitor", "off"):
+        raise ValueError("contracts must be 'block', 'monitor' or 'off', got {!r}".format(contracts))
     if getattr(session.call_tool, "__interlock_guarded__", False):
         return session
     # A fresh local after the None check: both wrappers capture it, and a
     # captured Optional is not narrowed inside a closure.
     delegate: Callable[..., Any] = original if original is not None else session.call_tool
     schema_map: Dict[str, str] = dict(schemas or {})
+    # The key this session's *server* contracts are held under. A session that
+    # names its server shares the key with any other session to the same
+    # server (one server, one contract); one that names none gets a private
+    # token, so two anonymous servers listing a tool of the same name never
+    # replace each other's contract. It keys contracts only: the trusted
+    # ``__origin__`` label stays exactly what the caller passed.
+    contract_origin = (origin if isinstance(origin, str) and origin
+                       else "\x00session:" + secrets.token_hex(8))
     from .decorator import register_mode  # local: decorator imports this module
     register_mode("mcp_session:{}".format(origin or type(session).__name__), enforcement)
 
@@ -285,7 +325,49 @@ def guard_mcp_session(
             labels["__schema__"] = schema_map[name]
         return labels
 
+    def server_contract(phase: str, name: str, call_id: str, value: Any) -> None:
+        """Settle the server's own contract for this call (``value`` is its
+        arguments) or result (``value`` is what the tool returned), when it is
+        the contract in force: one receipt, and :class:`Blocked` on a refusal
+        unless ``contracts="monitor"`` (or the session's own monitor mode)."""
+        if contracts == "off":
+            return
+        active = engine or get_engine()
+        layer = getattr(active, "contracts", None)
+        policy = layer if isinstance(layer, Mapping) else None
+        found = _contracts.lookup(name, origin=contract_origin, policy=policy)
+        if found is None or found.layer != "server":
+            return
+        if (found.input if phase == "call" else found.output) is None:
+            return
+        from ..detectors.tool_contract_guard import judge  # local: only once one applies
+        if phase == "call":
+            args = strip_trust_labels(value)
+        else:
+            value = scrub(value)  # as the result path does, before any rule sees it
+            args = strip_trust_labels(result_payload(value))
+        event = SensorEvent(
+            action=name, args=args, principal=principal or current_principal(),
+            span_id=current_span(), parent_principal=current_parent_principal(),
+            phase=phase, call_id=call_id, labels=labels_for(name),
+        )
+        scope = (_contracts.site(event.args) if phase == "call"
+                 else _contracts.site(event.args, result=value))
+        with scope:
+            try:
+                decision = judge(event, phase, layers=("server",), origin=contract_origin,
+                                 policy=policy)
+            except Exception:  # a bug here must refuse, never allow (as the guard rule does)
+                decision = Decision.block(
+                    "tool_contract: the server's contract could not be checked, denied "
+                    "fail-closed", policy_id="tool_contract")
+        if decision is None:
+            return
+        mode = "monitor" if contracts == "monitor" or enforcement == "monitor" else enforcement
+        settle(event, decision, engine=active, enforcement=mode, site="mcp contract ")
+
     def check(name: str, arguments: Optional[Dict[str, Any]], call_id: str) -> Dict[str, Any]:
+        server_contract("call", name, call_id, arguments)
         safe = enforce_tool_call(
             name, arguments, engine=engine, enforcement=enforcement,
             principal=principal, call_id=call_id, labels=labels_for(name),
@@ -293,6 +375,20 @@ def guard_mcp_session(
         # A MODIFY rewrite is trusted code, but the server must never receive a
         # reserved key: strip again on the way out.
         return strip_trust_labels(safe)
+
+    def returned(name: str, out: Any, call_id: str) -> Any:
+        try:
+            server_contract("result", name, call_id, out)
+        except Blocked:
+            # The result is withheld: free the call's provenance slot, as the
+            # result path does for a result it refuses.
+            get_tracker().take_call(call_id, span_id=current_span())
+            raise
+        return enforce_tool_result(
+            name, out, engine=engine,
+            enforcement=enforcement, principal=principal, call_id=call_id,
+            labels=labels_for(name),
+        )
 
     def failed(name: str, arguments: Optional[Dict[str, Any]], call_id: str,
                exc: BaseException) -> None:
@@ -313,11 +409,7 @@ def guard_mcp_session(
         except Exception as exc:
             failed(name, arguments, call_id, exc)
             raise
-        return enforce_tool_result(
-            name, out, engine=engine,
-            enforcement=enforcement, principal=principal, call_id=call_id,
-            labels=labels_for(name),
-        )
+        return returned(name, out, call_id)
 
     @functools.wraps(delegate)
     def sync_wrapper(name: str, arguments: Optional[Dict[str, Any]] = None,
@@ -329,13 +421,48 @@ def guard_mcp_session(
         except Exception as exc:
             failed(name, arguments, call_id, exc)
             raise
-        return enforce_tool_result(
-            name, out, engine=engine,
-            enforcement=enforcement, principal=principal, call_id=call_id,
-            labels=labels_for(name),
-        )
+        return returned(name, out, call_id)
 
     wrapper = async_wrapper if asyncio.iscoroutinefunction(delegate) else sync_wrapper
     wrapper.__interlock_guarded__ = True  # type: ignore[attr-defined]
     session.call_tool = wrapper
+    lister = getattr(session, "list_tools", None)
+    if callable(lister) and not getattr(lister, "__interlock_guarded__", False):
+        session.list_tools = _guard_listing(lister, origin=contract_origin, contracts=contracts)
     return session
+
+
+def _guard_listing(delegate: Callable[..., Any], *, origin: Optional[str],
+                   contracts: str) -> Callable[..., Any]:
+    """Wrap ``list_tools`` so each listing is classified and its schemas
+    registered on the way through. The listing itself is returned as it came,
+    and nothing here can make the call fail: the capture swallows its own
+    errors, and an error from the server propagates untouched."""
+
+    def capture(listing: Any) -> None:
+        try:
+            _vocabulary.classify_listing(listing)
+        except Exception:  # classification adds scrutiny; it must not cost a listing
+            _log.debug("interlock: listing not classified", exc_info=True)
+        if contracts == "off":
+            return
+        try:
+            _contracts.register_listing(listing, origin=origin)
+        except Exception:
+            _log.debug("interlock: listing contracts not registered", exc_info=True)
+
+    @functools.wraps(delegate)
+    async def async_lister(*args: Any, **kw: Any) -> Any:
+        listing = await delegate(*args, **kw)
+        capture(listing)
+        return listing
+
+    @functools.wraps(delegate)
+    def sync_lister(*args: Any, **kw: Any) -> Any:
+        listing = delegate(*args, **kw)
+        capture(listing)
+        return listing
+
+    lister = async_lister if asyncio.iscoroutinefunction(delegate) else sync_lister
+    lister.__interlock_guarded__ = True  # type: ignore[attr-defined]
+    return lister

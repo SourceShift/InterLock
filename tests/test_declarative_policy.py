@@ -8,7 +8,14 @@ import time
 
 import pytest
 
-from interlock import PolicyEngine, SensorEvent, Verdict, deny_when, vocabulary
+from interlock import (
+    PolicyEngine,
+    SensorEvent,
+    Verdict,
+    contracts,
+    deny_when,
+    vocabulary,
+)
 from interlock.policy.declarative import (
     PolicyError,
     check_policy_file,
@@ -29,6 +36,18 @@ def _isolate_vocabulary():
         yield
     finally:
         vocabulary._restore(saved)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_contracts():
+    # A policy's contracts belong to its engine and are never published, but
+    # the API and server layers are process-wide: restore them so one test's
+    # registration cannot decide another test's call.
+    saved = contracts._snapshot()
+    try:
+        yield
+    finally:
+        contracts._restore(saved)
 
 
 def ev(action="run", phase="call", **args):
@@ -671,3 +690,174 @@ def test_an_overlay_may_add_a_class_rule(repo, tmp_path):
     engine = load_policy_file(str(repo / "base.json"), overlays=[overlay], trust=store)
     assert engine.overlays[-1][1] == "applied"
     assert verdict(engine, ev("stripe_charge")) is Verdict.BLOCK
+
+
+# --- tool contracts ------------------------------------------------------------------
+#
+# A contract states the shape a tool's arguments and its result must have. The
+# policy file's "tools" section takes one in place of the list of argument
+# names, and a policy that declares a contract installs the rule that enforces
+# it. The contract belongs to the engine that compiled it: it is in force while
+# that engine evaluates and nowhere else, so loading, checking or previewing
+# another document cannot change what a running policy enforces.
+
+REFUND_CONTRACT = {
+    "input": {"type": "object", "additionalProperties": False,
+              "required": ["refund_id", "amount"],
+              "properties": {"refund_id": {"type": "string", "pattern": "^RF-[0-9]{8}$"},
+                             "amount": {"type": "number", "exclusiveMinimum": 0,
+                                        "maximum": 500}}},
+    "output": {"type": "object", "properties": {"status": {"type": "string"}}},
+    "on_violation": "block",
+}
+
+
+def test_the_list_form_of_tools_still_works():
+    engine = load_policy({"tools": {"issue_refund": ["refund_id", "amount"]},
+                           "rules": [rule(id="typo", when={"all": [{"action": "issue_refund"},
+                                                                    {"arg": "refun_id", "eq": "x"}]}),
+                                     rule(id="ok", when={"all": [{"action": "issue_refund"},
+                                                                  {"arg": "refund_id", "eq": "x"}]})]})
+    assert engine.policy_ids == ["ok"]
+    assert "has no argument 'refun_id'" in engine.quarantined[0]
+    assert "did you mean 'refund_id'" in engine.quarantined[0]
+    # The list form declares no contract, so it installs no contract rule.
+    assert engine.contracts == {}
+    assert "tool-contract" not in engine.policy_ids
+
+
+def test_a_contract_declares_the_argument_names_for_the_typo_check():
+    engine = load_policy({"tools": {"issue_refund": REFUND_CONTRACT},
+                           "rules": [rule(id="typo", when={"all": [{"action": "issue_refund"},
+                                                                    {"arg": "refun_id", "eq": "x"}]}),
+                                     rule(id="ok", when={"all": [{"action": "issue_refund"},
+                                                                  {"arg": "amount", "gt": 10}]})]})
+    # The same typo the list form catches, caught the same way.
+    assert engine.policy_ids == ["tool-contract", "tool-contract.result", "ok"]
+    assert "has no argument 'refun_id'" in engine.quarantined[0]
+    assert "did you mean 'refund_id'" in engine.quarantined[0]
+
+
+def test_a_policy_with_a_contract_installs_the_contract_rule():
+    engine = load_policy({"tools": {"issue_refund": REFUND_CONTRACT},
+                           "rules": [rule(id="own", when={"action": "x"})]})
+    assert engine.policy_ids[:2] == ["tool-contract", "tool-contract.result"]
+    assert set(engine.contracts) == {"issue_refund"}
+    # The rule enforces the contract: a call that does not fit it is refused,
+    # and the reason names the argument, never its value.
+    decision = engine.evaluate(ev("issue_refund", refund_id="RF-1", amount=40))
+    assert decision.verdict is Verdict.BLOCK
+    assert decision.attributed_to == "refund_id"
+    assert "does not match the required pattern" in decision.reason
+    assert engine.evaluate(
+        ev("issue_refund", refund_id="RF-12345678", amount=40)).verdict is Verdict.ALLOW
+    # The result-phase rule enforces the output schema, and only results.
+    assert engine.evaluate(
+        ev("issue_refund", phase="result", status=5)).verdict is Verdict.BLOCK
+    assert engine.evaluate(
+        ev("issue_refund", phase="result", status="ok")).verdict is Verdict.ALLOW
+
+
+def test_the_contract_rule_ids_are_reserved():
+    engine = load_policy({"tools": {"issue_refund": REFUND_CONTRACT},
+                           "rules": [rule(id="tool-contract", when={"action": "x"}),
+                                     rule(id="tool-contract.result", when={"action": "y"}),
+                                     rule(id="own", when={"action": "z"})]})
+    # The document's own rules are quarantined; the contract's rules stand.
+    assert engine.policy_ids == ["tool-contract", "tool-contract.result", "own"]
+    assert len(engine.quarantined) == 2
+    assert all("reserved" in q for q in engine.quarantined)
+
+
+def test_an_overlay_may_not_declare_a_contract(repo, tmp_path):
+    base = repo / "base.json"
+    base.write_text(json.dumps({"rules": [rule(id="base", when={"action": "b"})]}))
+    overlay = write_overlay(repo, {"tools": {"issue_refund": REFUND_CONTRACT},
+                                   "rules": [rule(id="extra", when={"action": "x"})]})
+    store = TrustStore(str(tmp_path / "trust.json"))
+    store.add(overlay)
+    engine = load_policy_file(str(base), overlays=[overlay], trust=store)
+    status = engine.overlays[-1][1]
+    assert status.startswith("ignored: ") and "may not declare a tool contract" in status
+    # Ignored whole: the overlay's own rule did not land either, and the base
+    # policy's contracts are untouched.
+    assert engine.policy_ids == ["base"]
+    assert engine.contracts == {}
+
+
+def test_a_second_document_leaves_the_first_engine_contracts_alone():
+    first = load_policy({"tools": {"issue_refund": REFUND_CONTRACT}, "rules": []})
+    second = load_policy({"rules": [rule(id="other", when={"action": "y"})]})
+    assert set(first.contracts) == {"issue_refund"}
+    assert second.contracts == {}
+    # The first engine still holds its contract, and still enforces it.
+    assert first.evaluate(
+        ev("issue_refund", refund_id="RF-1", amount=40)).verdict is Verdict.BLOCK
+    assert first.evaluate(
+        ev("issue_refund", refund_id="RF-12345678", amount=40)).verdict is Verdict.ALLOW
+    # The second engine declares no contract, so it enforces none.
+    assert second.evaluate(
+        ev("issue_refund", refund_id="RF-1", amount=40)).verdict is Verdict.ALLOW
+    # And nothing was published process-wide for another policy to inherit.
+    assert contracts.lookup("issue_refund") is None
+
+
+def test_checking_a_file_leaves_the_running_contracts_alone(tmp_path):
+    from interlock.policy.lint import lint_file
+
+    running = tmp_path / "a.json"
+    running.write_text(json.dumps({"tools": {"issue_refund": REFUND_CONTRACT}, "rules": []}))
+    engine = load_policy_file(str(running))
+    assert set(engine.contracts) == {"issue_refund"}
+    # Inspecting another file - one with a contract of its own - is not the
+    # running policy, and must not change the running contracts.
+    other = tmp_path / "b.json"
+    other.write_text(json.dumps({"tools": {"issue_refund": {"input": {"type": "array"}}},
+                                 "rules": []}))
+    report = check_policy_file(str(other))
+    assert report["rules"] == ["tool-contract", "tool-contract.result"]
+    lint_file(str(other))
+    assert set(engine.contracts) == {"issue_refund"}
+    assert engine.contracts["issue_refund"].input["required"] == ["refund_id", "amount"]
+    assert engine.evaluate(
+        ev("issue_refund", refund_id="RF-1", amount=40)).verdict is Verdict.BLOCK
+    # The checked file's contract was validated, and stayed on its own engine.
+    assert contracts.lookup("issue_refund") is None
+
+
+@pytest.mark.parametrize("spec, message", [
+    ({"input": "not a schema"}, "a schema must be an object"),
+    ({"input": {"type": "nonsense"}}, "'type' must be one of"),
+    ({"input": {"type": "object", "properties": "nope"}},
+     "'properties' must map a field name to a schema"),
+])
+def test_a_contract_the_validator_cannot_read_fails_the_load(spec, message):
+    with pytest.raises(PolicyError) as info:
+        load_policy({"tools": {"issue_refund": spec}, "rules": []})
+    assert "issue_refund" in str(info.value)
+    assert message in str(info.value)
+
+
+def test_two_documents_may_not_declare_different_contracts_for_one_action(tmp_path):
+    base = tmp_path / "base.json"
+    base.write_text(json.dumps({"tools": {"issue_refund": {"input": {"type": "object"}}},
+                                "rules": []}))
+    child = tmp_path / "child.json"
+    child.write_text(json.dumps({"extends": "base.json",
+                                 "tools": {"issue_refund": {"input": {"type": "array"}}},
+                                 "rules": []}))
+    with pytest.raises(PolicyError) as info:
+        load_policy_file(str(child))
+    assert "already declares a different contract" in str(info.value)
+
+
+def test_two_documents_may_declare_the_same_contract(tmp_path):
+    base = tmp_path / "base.json"
+    base.write_text(json.dumps({"tools": {"issue_refund": {"input": {"type": "object"}}},
+                                "rules": []}))
+    child = tmp_path / "child.json"
+    child.write_text(json.dumps({"extends": "base.json",
+                                 "tools": {"issue_refund": {"input": {"type": "object"}}},
+                                 "rules": []}))
+    engine = load_policy_file(str(child))
+    assert set(engine.contracts) == {"issue_refund"}

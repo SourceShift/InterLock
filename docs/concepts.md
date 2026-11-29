@@ -170,11 +170,12 @@ Two things to remember about results:
 - **Blocking a result doesn't undo the tool.** By the time a result exists, the
   tool has run and its side effects stand. Blocking only keeps the output from
   your agent.
-- **Most detectors check calls.** Of the 125 built-in detectors, six are
-  result rules: `tool_result_injection_guard` (withholds a poisoned result) and
+- **Most detectors check calls.** Of the 126 built-in detectors, seven also
+  check results: `tool_result_injection_guard` (withholds a poisoned result) and
   its rewriting twin `tool_result_injection_sanitizer` (removes the injected
   lines, delivers the rest), `tool_output_secret_redactor`, `data_masking_guard`,
-  `http_status_guard` and `result_size_guard`. To scan results for anything
+  `http_status_guard`, `result_size_guard`, and `tool_contract_guard`, which
+  checks a result against the tool's output contract. To scan results for anything
   else, write a result rule.
   [Writing rules](guides/writing-rules.md#check-results) shows how.
 

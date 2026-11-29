@@ -25,6 +25,10 @@ NOT_JSON = {
     ("skill_digest_guard", "skill_digest_guard"):
         "the digest needs a real skill directory, which JSON cannot express, so its "
         "behaviour is pinned by tests/test_skill_digest_guard.py",
+    ("tool_contract_guard", "tool_contract_guard"):
+        "the contract it enforces lives in the contract registry, which the JSON "
+        "runner cannot express, so its behaviour is pinned by "
+        "tests/test_tool_contract_guard.py",
 }
 
 

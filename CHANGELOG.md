@@ -11,6 +11,46 @@ breaking changes land.
 
 ### Added
 
+- **Tool contracts: the shape a tool's arguments and its result must have.** A
+  model hallucinates arguments - a `refund_id` in the wrong format, a negative
+  amount, an `is_admin` nobody asked for - and a tool returns the wrong shape,
+  or ten thousand rows. `interlock/contracts.py` states that shape in a closed
+  subset of JSON Schema (`type`, `enum`, `const`, `pattern`, `minLength`,
+  `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`,
+  `minItems`, `maxItems`, `items`, `properties`, `required` and
+  `additionalProperties`; every other keyword is not checked) and refuses a
+  call, or a result, that does not fit it. It never allows anything: a value
+  that fits is simply not refused. A policy file declares one under `"tools"`,
+  where an action maps either to the list of its argument names (today's
+  meaning) or to a contract object with `"input"`, `"output"` and
+  `"on_violation"`. Writing the contract is enough to enforce it: a policy
+  with at least one contract installs the new `tool_contract_guard` detector
+  itself, as the rules `tool-contract` (calls) and `tool-contract.result`
+  (results), and a rule of your own with one of those ids is quarantined. A
+  contract's `input.properties` names feed the load-time argument-name typo
+  check exactly as the list form does, and `on_violation` is `"block"` (the
+  default), `"escalate"` or `"modify"` (drop the fields that
+  `additionalProperties: false` does not allow and keep the call; every other
+  violation blocks).
+  Contracts belong to the engine that loaded them and are in force only while
+  it evaluates, so no load, check or preview changes another engine's
+  contracts; a schema the validator cannot read fails the whole load, and an
+  overlay may not declare a contract. A signed artifact does not carry
+  contracts: a document that declares one is refused with an `ArtifactError`
+  rather than signed without it.
+
+  An MCP server declares its own schemas, so `guard_mcp_session(...,
+  contracts=)` wraps `list_tools` as well: every listing passes through
+  unchanged, is classified, and each tool's `inputSchema` and `outputSchema` is
+  registered as that server's contract. `"block"` refuses a call, or a result,
+  that breaks it, `"monitor"` records the would-be refusal and lets it
+  through, and `"off"` registers nothing. An operator's policy or API contract
+  for the same action wins over the server's, and a server's patterns are
+  never run, because a hostile regex would hang the process.
+
+  `validate`, `Violation`, `unchecked` and `register_contract` are exported
+  from `interlock`, with `interlock.contracts` holding the rest.
+
 - **One action vocabulary for every detector.** The 27 egress-aware detectors
   each kept their own list of action names, in ten different versions, and a
   tool missing from a list was invisible to that detector: `email_pii_redactor`

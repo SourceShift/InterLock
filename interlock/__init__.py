@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Any, List, Optional
 
 from . import brace
+from . import contracts
 from . import sink
 from . import vocabulary
 from ._runtime import get_engine, set_engine
@@ -35,6 +36,7 @@ from .context import (
     set_principal,
     span,
 )
+from .contracts import Violation, register_contract, unchecked, validate
 from .enforce import Blocked, Decision, NotApproved, Verdict
 from .event import SensorEvent, new_call_id
 from .flow import FlowTracker, flow_matches, origin_for_tool, record_origin
@@ -110,6 +112,11 @@ __all__ = [
     "members",
     "register",
     "classify_listing",
+    "contracts",
+    "validate",
+    "Violation",
+    "unchecked",
+    "register_contract",
     "__version__",
 ]
 

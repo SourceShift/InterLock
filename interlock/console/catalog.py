@@ -50,7 +50,7 @@ CATEGORIES: List[Tuple[str, str, List[str]]] = [
             "prototype_pollution_guard", "open_redirect_guard",
             "crlf_header_injection_guard", "script_tag_output_guard",
             "ansi_escape_output_guard", "url_scheme_guard", "mass_assignment_guard",
-            "pickle_deser_guard", "download_extension_guard",
+            "tool_contract_guard", "pickle_deser_guard", "download_extension_guard",
         ],
     ),
     (
@@ -181,6 +181,9 @@ SCOPE_NOTES: Dict[str, str] = {
                           "rolling `window_s`",
     "tool_budget_limiter": "any call, counted per tool name",
     "tool_policy": "any call",
+    "tool_contract_guard": "calls (or, with `phase=\"result\"`, results) of an action "
+                           "with a tool contract, from the policy's `\"tools\"` or "
+                           "`register_contract`",
     "runbook_guard": "calls carrying `command`/`cmd`/`argv` (or the `keys` you name); "
                      "everything else in those arguments must match a runbook",
     "secret_path_command_guard": "calls carrying `command`/`cmd` (or the `keys` you "
