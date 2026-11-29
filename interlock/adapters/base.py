@@ -565,14 +565,32 @@ def _record_result(call: HookCall, delivered: Any, inbound: Any) -> None:
     """Remember what the agent will read, so a later call that copies it
     carries this tool's label - and the taint label when *inbound* (the
     result as the tool returned it, before any rewrite) carried an injected
-    instruction. Never called for a result that was withheld."""
+    instruction. Never called for a result that was withheld.
+
+    The result is also labelled ``derived:`` for each origin its own input
+    carried. A hook runs one process per event, so the call's PreToolUse
+    memory is gone by now; the payload repeats the input, and its origins are
+    recomputed from it. In a fresh process only the durable taint label is
+    visible there, so ``derived:taint:injection`` is the derived label a hook
+    host carries from one call to the next."""
     payload = result_payload(delivered)
     labels = [origin_for_tool(call.tool_name)]
     principal_label = origin_for_principal(call.agent)
     if principal_label is not None:
         labels.append(principal_label)
-    get_tracker().record(payload, tainted_labels(labels, payload, inbound),
-                         span_id=call.session_id)
+    tracker = get_tracker()
+    labels = tainted_labels(labels, payload, inbound)
+    # The input's origins exactly as PreToolUse computed them (call_events also
+    # resolves a Glob pattern and splits a patch), so a fragment labelled at call
+    # time is the fragment derived from here.
+    origins: Dict[str, Any] = {}
+    for event in call_events(call.agent, call.tool_name, dict(call.tool_input),
+                             session_id=call.session_id, call_id=call.call_id or "",
+                             cwd=call.cwd):
+        for key, found in (event.origins or {}).items():
+            origins[key] = tuple(dict.fromkeys(tuple(origins.get(key, ())) + tuple(found)))
+    labels.extend(tracker.derived_from(origins))
+    tracker.record(payload, labels, span_id=call.session_id)
 
 
 def _decide_result(adapter: Adapter, call: HookCall, engine: Any, enforcement: str) -> Rendered:

@@ -84,6 +84,10 @@ def enforce_tool_call(
     "tool:fetch_url"}``). It is merged with the process
     :class:`~interlock.flow.FlowTracker`'s view, so an integration that knows a
     value's source can say so without waiting for a tool result to record it.
+    Once the call is permitted, those origins are held under ``call_id``, and
+    the result recorded for the same ``call_id`` is labelled ``derived:`` for
+    each of them (see :mod:`interlock.flow`). With no ``call_id`` there is
+    nothing to link, and the result inherits nothing.
     """
     # Arguments are model-influenced: a reserved trust key in them is never a
     # fact. Strip first, then take a copy - the event gets its own dict, so a
@@ -114,6 +118,9 @@ def enforce_tool_call(
                      elapsed_us=elapsed_us, site="mcp ")
     if outcome.verdict == Verdict.MODIFY and outcome.modified_args:
         args.update(outcome.modified_args)
+    # The call is permitted: what its arguments carried, its result inherits.
+    # A refused call raised above, so it never holds a slot.
+    get_tracker().remember_call(call_id, event.origins, span_id=span_id)
     # Placeholders become secrets only now, after the decision is final.
     return substitute_call(event, args, enforcement=enforcement)
 
@@ -168,6 +175,9 @@ def _enforce_result(
     # A secret the tool echoed back never reaches a result rule or the caller.
     result = scrub(result)
     span_id = current_span()
+    # Released before the decision, so a withheld result frees its call's slot
+    # too; the labels are only applied below, to a delivered result.
+    inherited = get_tracker().take_call(call_id, span_id=span_id)
     payload = strip_trust_labels(result_payload(result))
     event = SensorEvent(
         action=action,
@@ -207,6 +217,9 @@ def _enforce_result(
     # egress field is refused by a ``block_origins`` policy. The inbound
     # payload is what is scanned - a sanitizer may have removed the line.
     labels_out = tainted_labels(labels_out, result_payload(delivered), payload)
+    # A rewrite of labelled arguments (a summary of a fetched page) shares no
+    # text with them; the call's own memory is what carries the origin over.
+    labels_out.extend(inherited)
     get_tracker().record(result_payload(delivered), labels_out, span_id=span_id)
     return delivered
 

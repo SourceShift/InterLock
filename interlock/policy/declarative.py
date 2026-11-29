@@ -43,7 +43,9 @@ code. A condition is one of:
   source→sink constraint a flat ``arg`` condition cannot state; see
   :mod:`interlock.flow`. Nested sinks use the argument path
   (``payload.body``), and a top-level sink name also matches that field one
-  level down.
+  level down. ``"derived": true`` also matches *source* behind ``derived:``
+  (a value a guarded call produced from it, such as a summary of a fetched
+  page); without it ``tool:fetch_url`` does not match ``derived:tool:fetch_url``.
 
 A rule's ``"on"`` key (an action name, a list, or ``{"glob": ...}``) limits it
 to those actions; it is how a catalogued detector, which scans every string
@@ -1256,14 +1258,25 @@ def _flow_condition(spec: Any, where: str,
     error, not a rule that can never fire. A literal sink name is checked
     against a known tool schema exactly as an ``arg`` condition is; a glob is
     not, because its expansion is not known until an event arrives.
+
+    ``"derived": true`` widens each source selector ``X`` to ``X`` and
+    ``derived:X`` at load time. A bare ``*`` already matches every label, and
+    a selector that is already ``derived:`` is not prefixed again.
     """
-    from ..flow import flow_matches
+    from ..flow import DERIVED_PREFIX, flow_matches
 
     if not isinstance(spec, dict):
         raise PolicyError("'flow' must be an object with 'source' and 'sink'", where)
-    _check_keys(spec, frozenset({"source", "sink"}), where + ".flow", "flow condition")
+    _check_keys(spec, frozenset({"source", "sink", "derived"}), where + ".flow",
+                "flow condition")
     sources = _flow_selectors(spec.get("source"), where + ".flow.source")
     sinks = _flow_selectors(spec.get("sink"), where + ".flow.sink")
+    derived = spec.get("derived", False)
+    if not isinstance(derived, bool):
+        raise PolicyError("'derived' must be true or false", where + ".flow.derived")
+    if derived:
+        sources = sources + [DERIVED_PREFIX + source for source in sources
+                             if source != "*" and not source.startswith(DERIVED_PREFIX)]
     for sink in sinks:
         if not any(char in sink for char in "*?["):
             _check_arg_name(sink, where + ".flow.sink", actions)

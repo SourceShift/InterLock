@@ -7,7 +7,10 @@ from interlock import flow
 from interlock.enforce import Blocked, Verdict
 from interlock.event import SensorEvent
 from interlock.flow import (
+    MAX_PENDING_CALLS,
     FlowTracker,
+    derived_labels,
+    flow_matches,
     normalise_origins,
     origin_for_principal,
     origin_for_tool,
@@ -304,3 +307,158 @@ def test_the_canary_case_is_a_flow_rule_too():
     )
 
     assert engine.evaluate(event).verdict == Verdict.BLOCK
+
+
+# --- derived labels ------------------------------------------------------------
+
+
+def test_a_derived_label_is_prefixed_once_and_never_nested():
+    assert derived_labels(["tool:fetch_url", "derived:tool:fetch_url", "tool:fetch_url"]) == [
+        "derived:tool:fetch_url"]
+    assert derived_labels(["derived:derived:x"]) == ["derived:derived:x"]
+    assert derived_labels([None, "", 3, " tool:a "]) == ["derived:tool:a"]
+    assert derived_labels("tool:a") == ["derived:tool:a"]
+
+
+def test_derived_taint_is_listed_first_and_survives_the_cap():
+    assert derived_labels(["tool:fetch_url", "principal:p", "taint:injection"]) == [
+        "derived:taint:injection", "derived:tool:fetch_url", "derived:principal:p"]
+    many = derived_labels(["tool:t{}".format(n) for n in range(100)] + ["taint:injection"])
+    assert len(many) == 32
+    assert many[0] == "derived:taint:injection"
+
+
+def test_inherited_labels_come_before_this_hops_own():
+    """A chain's root is inherited at every hop; listing ancestors first keeps
+    it at a fixed place, so the caps trim the newest hops instead."""
+    assert derived_labels(["tool:rewrite_2", "principal:p", "derived:tool:fetch_url",
+                           "derived:principal:p", "derived:tool:rewrite_1"]) == [
+        "derived:tool:fetch_url", "derived:principal:p", "derived:tool:rewrite_1",
+        "derived:tool:rewrite_2"]
+    assert derived_labels(["tool:a", "derived:taint:injection", "taint:injection",
+                           "derived:tool:root"]) == [
+        "derived:taint:injection", "derived:tool:root", "derived:tool:a"]
+    many = derived_labels(["tool:t{}".format(n) for n in range(100)] + ["derived:tool:root"])
+    assert many[0] == "derived:tool:root"
+
+
+def test_a_remembered_call_passes_its_labels_to_its_result_once():
+    tracker = FlowTracker()
+    tracker.remember_call("c1", {"text": ("tool:fetch_url",), "lang": "derived:tool:x"},
+                          span_id="run-1")
+
+    assert tracker.take_call("c1", span_id="run-2") == ()
+    # Arguments share the slots round-robin, in argument order; within one
+    # argument the chain's root still comes first.
+    assert tracker.take_call("c1", span_id="run-1") == (
+        "derived:tool:fetch_url", "derived:tool:x")
+    assert tracker.take_call("c1", span_id="run-1") == ()
+
+
+def test_an_unidentified_or_unlabelled_call_is_not_remembered():
+    tracker = FlowTracker()
+    tracker.remember_call(None, {"text": "tool:fetch_url"})
+    tracker.remember_call("", {"text": "tool:fetch_url"})
+    tracker.remember_call("c1", {})
+
+    assert tracker.take_call(None) == ()
+    assert tracker.take_call("") == ()
+    assert tracker.take_call("c1") == ()
+
+
+def test_no_span_and_an_empty_span_are_one_scope():
+    tracker = FlowTracker()
+    tracker.remember_call("c1", {"text": "tool:fetch_url"}, span_id=None)
+
+    assert tracker.take_call("c1", span_id="") == ("derived:tool:fetch_url",)
+
+
+def test_derive_false_remembers_nothing():
+    tracker = FlowTracker(derive=False)
+    tracker.remember_call("c1", {"text": "tool:fetch_url"})
+
+    assert tracker.take_call("c1") == ()
+    assert tracker.derived_from({"text": ("tool:fetch_url",)}) == []
+
+
+def test_the_call_memory_stays_within_its_bound():
+    tracker = FlowTracker()
+    calls = 10 * MAX_PENDING_CALLS
+    for index in range(calls):
+        tracker.remember_call("c{}".format(index), {"text": "tool:fetch_url"})
+
+    held = [index for index in range(calls) if tracker.take_call("c{}".format(index))]
+
+    # The oldest are dropped first: exactly the newest bound's worth survive.
+    assert held == list(range(calls - MAX_PENDING_CALLS, calls))
+
+
+def test_reset_forgets_pending_calls():
+    tracker = FlowTracker()
+    tracker.remember_call("c1", {"text": "tool:fetch_url"})
+    tracker.reset()
+
+    assert tracker.take_call("c1") == ()
+
+
+def test_existing_selectors_do_not_match_a_derived_origin():
+    event = SensorEvent(action="send_email", args={"body": "x"},
+                        origins={"body": ("derived:tool:fetch_url",
+                                          "derived:taint:injection")})
+
+    assert flow_matches(event, "tool:fetch_url", "body") is None
+    assert flow_matches(event, "tool:*", "body") is None
+    assert flow_matches(event, "taint:*", "body") is None
+    assert flow_matches(event, "*", "body") == ("body", "derived:tool:fetch_url")
+    assert flow_matches(event, "derived:taint:*", "body") == (
+        "body", "derived:taint:injection")
+
+
+def _derived_flow_rule(source, derived):
+    rule = _flow_rule(source=source)
+    rule["when"]["flow"]["derived"] = derived
+    return rule
+
+
+def test_the_derived_key_matches_a_direct_and_a_derived_origin():
+    engine = _policy(_derived_flow_rule("tool:fetch_url", True))
+    direct = SensorEvent(action="send_email", args={"body": "x"},
+                         origins={"body": ("tool:fetch_url",)})
+    derived = SensorEvent(action="send_email", args={"body": "x"},
+                          origins={"body": ("derived:tool:fetch_url",)})
+    other = SensorEvent(action="send_email", args={"body": "x"},
+                        origins={"body": ("derived:tool:read_file",)})
+
+    assert engine.evaluate(direct).verdict == Verdict.BLOCK
+    assert engine.evaluate(derived).verdict == Verdict.BLOCK
+    assert engine.evaluate(other).verdict == Verdict.ALLOW
+
+
+def test_without_the_derived_key_a_derived_origin_is_not_matched():
+    for derived in (False, None):
+        rule = _flow_rule() if derived is None else _derived_flow_rule("tool:fetch_url", derived)
+        engine = _policy(rule)
+        event = SensorEvent(action="send_email", args={"body": "x"},
+                            origins={"body": ("derived:tool:fetch_url",)})
+
+        assert engine.evaluate(event).verdict == Verdict.ALLOW
+
+
+def test_the_derived_key_widens_globs_and_lists_but_not_star_or_derived():
+    engine = _policy(_derived_flow_rule(["taint:*", "derived:tool:x"], True))
+    hits = [("derived:taint:injection", True), ("taint:injection", True),
+            ("derived:tool:x", True), ("derived:derived:tool:x", False),
+            ("tool:x", False)]
+
+    for label, blocked in hits:
+        event = SensorEvent(action="send_email", args={"body": "x"},
+                            origins={"body": (label,)})
+        assert (engine.evaluate(event).verdict == Verdict.BLOCK) is blocked, label
+
+
+def test_a_non_boolean_derived_key_is_quarantined_at_load():
+    for value in ("true", 1, None):
+        engine = _policy(_derived_flow_rule("tool:fetch_url", value))
+
+        assert engine.policy_ids == []
+        assert engine.quarantined and "derived" in engine.quarantined[0]

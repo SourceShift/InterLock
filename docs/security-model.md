@@ -361,14 +361,24 @@ listed earlier on this page, and the plane does not compensate for them.
   can flood it to evict an older fragment. It retains up to 512 short
   fragments of tool output (about 256 KiB) in process memory to do the match;
   `FlowTracker.reset()` clears them, and a result never reaches it when a rule
-  blocked the result. A hook adapter that starts a fresh process for every tool
-  call loses the tracker between calls, so flow rules there need a long-lived
-  process (the sidecar, or in-process `@guard` / `guard_mcp_session`).
+  blocked the result. A rewrite done *inside a guarded call* (a summariser
+  tool) no longer launders the origin. The call's result is labelled
+  `derived:<label>` for each label its arguments carried, so a summary of a
+  fetched page carries `derived:tool:fetch_url` and a summary of a poisoned
+  one carries `derived:taint:injection`. This is per call and over-approximate,
+  and it uses at most 512 pending calls, oldest evicted first. A rewrite the
+  model makes in its own output between two calls is still invisible. A hook
+  adapter that starts a fresh process for every tool call loses the tracker
+  between calls. `--flow-state` keeps only the taint label, and its derived
+  form, as digests in a file. So on a hook host `derived:taint:injection` is
+  the one derived label that reaches the next call, and other flow rules need
+  a long-lived process (the sidecar, or in-process `@guard` /
+  `guard_mcp_session`).
   **Accepted:** the rule catches the
   common exfiltration shape - fetched or read data copied verbatim into an
-  outbound field - and is defence in depth alongside the egress allowlist,
-  redaction and volume rules, not a replacement for them. Intra-argument
-  laundering is not modelled.
+  outbound field, or rewritten by a guarded tool - and is defence in depth
+  alongside the egress allowlist, redaction and volume rules, not a
+  replacement for them. Intra-argument laundering is not modelled.
 - **Node.js has holes no JavaScript patch can close.** ESM named imports are now
   closable by an opt-in module loader (`registerEsmInterceptors`, or the
   `node --import interlock-guard/esm-hook` preload), which must run before any

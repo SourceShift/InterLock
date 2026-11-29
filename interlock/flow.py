@@ -25,17 +25,37 @@ property it does give is the one an attacker is most likely to violate: moving
 a fetched document, a database row, or a secret into an outbound field
 verbatim.
 
+One rewrite the boundary *can* see is a guarded call: it knows what went in
+and what came out. When a guarded call's arguments carry origin labels, the
+result it delivers is also labelled ``derived:<label>`` for each of them, so a
+summary of a fetched page carries ``derived:tool:fetch_url`` although it shares
+no text with the page. Derivation is transitive and never nested: a label that
+is already ``derived:`` passes through unchanged, so a value three guarded hops
+from ``fetch_url`` is still ``derived:tool:fetch_url``. It is call-granular and
+over-approximate - any labelled argument labels the whole result - and it does
+not see a rewrite the model makes in its own output between two calls.
+
 Origins are labels:
 
 - ``tool:<canonical action>`` - a tool result entered here;
 - ``principal:<id>`` - the value was produced under that principal (so a
-  delegation edge is visible even when tool names are reused).
+  delegation edge is visible even when tool names are reused);
+- ``derived:<label>`` - a guarded call produced the value from an argument that
+  carried ``<label>`` (``derived:tool:fetch_url``, ``derived:taint:injection``).
+
+A selector matches a derived label only when it says so: ``tool:fetch_url``
+does not match ``derived:tool:fetch_url``, and ``taint:*`` does not match
+``derived:taint:injection``. A bare ``*`` matches every label, derived ones
+included.
 
 The tracker is bounded (a fixed number of fragments, a maximum fragment size,
 and a maximum amount of text inspected per call). A hostile tool can flood it to
 evict an older fragment; provenance is defence in depth, not the only control,
 and the bound is what keeps a long-lived agent process from growing without
-limit.
+limit. The labels a call's result will inherit are held for at most
+:data:`MAX_PENDING_CALLS` calls, oldest dropped first, and released when the
+result is recorded; a result whose call was never remembered (no ``call_id``,
+or evicted) inherits nothing rather than a guess.
 """
 from __future__ import annotations
 
@@ -44,7 +64,7 @@ import itertools
 import re
 import threading
 from collections import OrderedDict
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .actions import canonical_action
 from .event import SensorEvent
@@ -55,9 +75,18 @@ from .flow_ledger import digest_of
 TOOL_PREFIX = "tool:"
 #: Label prefix for the principal a value was produced under.
 PRINCIPAL_PREFIX = "principal:"
+#: Label prefix for a value a guarded call produced from a labelled argument.
+DERIVED_PREFIX = "derived:"
+#: The namespace of :data:`~interlock.taint.TAINT_INJECTION`; a derived label in
+#: it is listed first, so a label cap never drops it ahead of a tool name.
+_TAINT_PREFIX = "taint:"
 
 #: Fragments kept by a tracker, newest last. Old fragments are evicted first.
 MAX_FRAGMENTS = 512
+#: Guarded calls whose argument labels are held until their result is recorded,
+#: newest last. A call that never delivers one (blocked, failed) is evicted
+#: oldest first.
+MAX_PENDING_CALLS = 512
 #: A fragment shorter than this is not distinctive enough to track: it would
 #: match ordinary prose and turn provenance into a false-positive generator.
 MIN_FRAGMENT_CHARS = 16
@@ -92,6 +121,63 @@ def origin_for_principal(principal: Any) -> Optional[str]:
     if not isinstance(principal, str) or not principal.strip():
         return None
     return PRINCIPAL_PREFIX + principal.strip()
+
+
+def derived_labels(labels: Iterable[Any]) -> List[str]:
+    """The labels a result inherits from the labels its call's arguments carried.
+
+    Each label becomes ``derived:<label>`` once; a label that is already
+    derived passes through unchanged, so a chain of rewrites never nests the
+    prefix. Duplicates collapse. Taint-derived labels come first, then the
+    labels that were already derived (the chain's ancestors), then the ones
+    this hop prefixed: each hop adds labels of its own, and this order keeps
+    the chain's root at a fixed place, so the caps on a recorded label set and
+    on one argument's origins trim the newest hops, never the root, however
+    many rewrites sit in between. Non-string and empty labels are dropped; the
+    walk and the result are bounded like every other label list.
+    """
+    if isinstance(labels, str):
+        labels = (labels,)
+    inherited: Dict[str, None] = {}
+    fresh: Dict[str, None] = {}
+    for label in itertools.islice(labels, MAX_STRINGS * MAX_ORIGINS_PER_ARG):
+        if not isinstance(label, str) or not label.strip():
+            continue
+        label = label.strip()
+        if label.startswith(DERIVED_PREFIX):
+            inherited[label] = None
+        else:
+            fresh[DERIVED_PREFIX + label] = None
+    found = list(inherited) + [label for label in fresh if label not in inherited]
+    taint = DERIVED_PREFIX + _TAINT_PREFIX
+    ordered = [label for label in found if label.startswith(taint)] + [
+        label for label in found if not label.startswith(taint)]
+    return ordered[:MAX_ORIGINS_PER_ARG * 4]
+
+
+def _interleaved(groups: Sequence[Sequence[str]]) -> List[str]:
+    """One label list from each argument's ``derived:`` labels, fairly.
+
+    Taint-derived labels come first. The rest are taken round-robin, one from
+    each argument in turn, each argument's own list already root-first. A call
+    that merges a fetched value with an unrelated value whose rewrite history is
+    deep therefore keeps the fetched value's root near the front: walking the
+    arguments one after another would let the deep history fill every slot the
+    per-argument cap leaves, and push the root out.
+    """
+    taint = DERIVED_PREFIX + _TAINT_PREFIX
+    seen: Dict[str, None] = {}
+    for group in groups:
+        for label in group:
+            if label.startswith(taint):
+                seen.setdefault(label, None)
+    rest = [[label for label in group if not label.startswith(taint)] for group in groups]
+    depth = max((len(group) for group in rest), default=0)
+    for index in range(depth):
+        for group in rest:
+            if index < len(group):
+                seen.setdefault(group[index], None)
+    return list(seen)[:MAX_ORIGINS_PER_ARG * 4]
 
 
 def _as_origin_tuple(value: Any) -> Tuple[str, ...]:
@@ -201,8 +287,24 @@ def _taint_label() -> str:
 
 
 def _scope_key(span_id: Any) -> str:
-    """The ledger's scope for a span: the id, or ``""`` for an ad-hoc call."""
-    return span_id if isinstance(span_id, str) and span_id else ""
+    """The ledger's scope for a span: the id, or ``""`` for an ad-hoc call.
+
+    An id that itself starts with ``derived:`` is escaped with a leading NUL, so
+    it can never name the scope :func:`_derived_scope` gives another span."""
+    if not isinstance(span_id, str) or not span_id:
+        return ""
+    return "\x00" + span_id if span_id.startswith(DERIVED_PREFIX) else span_id
+
+
+def _derived_scope(span_id: Any) -> str:
+    """The ledger's scope for a span's *derived* taint.
+
+    The file stores digests with no label, so a summary of a poisoned page is
+    kept apart from the page: read back from this scope it is
+    ``derived:taint:injection``, and ``taint:*`` keeps its meaning across
+    processes as it does within one.
+    """
+    return DERIVED_PREFIX + _scope_key(span_id)
 
 
 class FlowTracker:
@@ -220,7 +322,14 @@ class FlowTracker:
     recomputed - :data:`~interlock.taint.TAINT_INJECTION` - is also written as
     fragment digests and consulted by the next process, for a fragment copied
     verbatim. The other labels are recomputed from the call itself and need no
-    memory.
+    memory. A derived taint label (``derived:taint:injection``) is kept the same
+    way, in a scope of its own, so it reads back as itself.
+
+    ``derive`` (on by default) labels a guarded call's delivered result
+    ``derived:<label>`` for each label its arguments carried: the boundary
+    calls :meth:`remember_call` once the call is permitted and
+    :meth:`take_call` when its result arrives. ``derive=False`` turns that
+    off, and a result then carries only the labels of its own tool.
     """
 
     def __init__(
@@ -230,23 +339,78 @@ class FlowTracker:
         min_fragment_chars: int = MIN_FRAGMENT_CHARS,
         max_record_chars: int = MAX_RECORD_CHARS,
         taint: Optional[Any] = None,
+        derive: bool = True,
     ) -> None:
         # ``taint`` is a LazyFile over :class:`~interlock.flow_ledger.TaintLedger`,
         # or None to keep even the taint label in this process only.
         self._taint = taint
+        self._derive = bool(derive)
         self._lock = threading.RLock()
         # (span, fragment) -> origins, in insertion order for eviction. A dict
         # keeps insertion order on every supported Python, but OrderedDict also
         # gives move_to_end() when a fragment is seen again.
         self._fragments: "OrderedDict[Tuple[Optional[str], str], Tuple[str, ...]]" = OrderedDict()
+        # (scope, call_id) -> the derived labels that call's result inherits,
+        # oldest first, so a call that never delivers a result is evicted.
+        self._calls: "OrderedDict[Tuple[str, str], Tuple[str, ...]]" = OrderedDict()
         self._max_fragments = max(1, int(max_fragments))
         self._min_chars = max(1, int(min_fragment_chars))
         self._max_record_chars = max(1, int(max_record_chars))
 
     def reset(self) -> None:
-        """Forget every recorded fragment. Intended for tests and session edges."""
+        """Forget every recorded fragment and pending call. Intended for tests
+        and session edges."""
         with self._lock:
             self._fragments.clear()
+            self._calls.clear()
+
+    def derived_from(self, origins: Optional[Mapping[str, Any]]) -> List[str]:
+        """The ``derived:`` labels a result inherits from a call's origin map.
+
+        *origins* is a per-argument map such as
+        :attr:`~interlock.event.SensorEvent.origins`; every argument's labels
+        count, because the call may have read any of them. Empty when
+        derivation is off or no argument carried a label.
+        """
+        if not self._derive:
+            return []
+        return _interleaved([derived_labels(labels)
+                             for labels in normalise_origins(origins).values()])
+
+    def remember_call(
+        self, call_id: Any, origins: Optional[Mapping[str, Any]], *,
+        span_id: Optional[str] = None,
+    ) -> None:
+        """Hold the labels *call_id*'s result will inherit until it is recorded.
+
+        Called once a guarded call is permitted, with the origin map its event
+        carried. A call with no id, or whose arguments carried no label, is not
+        held: there is nothing to inherit, and an empty entry would only evict
+        a real one. At most :data:`MAX_PENDING_CALLS` calls are held; the
+        oldest is dropped first.
+        """
+        if not isinstance(call_id, str) or not call_id:
+            return
+        labels = self.derived_from(origins)
+        if not labels:
+            return
+        key = (_scope_key(span_id), call_id)
+        with self._lock:
+            self._calls[key] = tuple(derived_labels(self._calls.get(key, ()) + tuple(labels)))
+            self._calls.move_to_end(key)
+            while len(self._calls) > MAX_PENDING_CALLS:
+                self._calls.popitem(last=False)
+
+    def take_call(self, call_id: Any, *, span_id: Optional[str] = None) -> Tuple[str, ...]:
+        """The labels :meth:`remember_call` held for *call_id*, releasing them.
+
+        Empty for a call that was never held, already taken, or evicted: a
+        result whose call is unknown inherits nothing rather than a guess.
+        """
+        if not isinstance(call_id, str) or not call_id:
+            return ()
+        with self._lock:
+            return self._calls.pop((_scope_key(span_id), call_id), ())
 
     def record(self, value: Any, origins: Iterable[str], *, span_id: Optional[str] = None) -> None:
         """Remember every distinctive string under *value* as coming from *origins*.
@@ -255,14 +419,22 @@ class FlowTracker:
         records nothing: provenance without a source is not provenance. When a
         taint keeper is configured and the value carries the taint label, the
         fragments are also remembered by digest, so a later process recognises
-        the same text copied verbatim.
+        the same text copied verbatim; a derived taint label is remembered
+        under the span's derived scope.
         """
         labels = _as_origin_tuple(origins)
         if not labels:
             return
         found = list(_strings(value, ""))
         budget = self._max_record_chars
-        tainted = self._taint is not None and _taint_label() in labels
+        scopes: List[str] = []
+        if self._taint is not None:
+            taint = _taint_label()
+            if taint in labels:
+                scopes.append(_scope_key(span_id))
+            if DERIVED_PREFIX + taint in labels:
+                scopes.append(_derived_scope(span_id))
+        tainted = bool(scopes)
         digests: List[str] = []
         with self._lock:
             for _path, text in found:
@@ -289,7 +461,8 @@ class FlowTracker:
             ledger = keeper.get()
             if ledger is not None:
                 try:
-                    ledger.remember(_scope_key(span_id), digests)
+                    for scope in scopes:
+                        ledger.remember(scope, digests)
                 except Exception as exc:
                     keeper.fail(exc)
 
@@ -306,22 +479,28 @@ class FlowTracker:
         A durable taint keeper adds the label the current call cannot recompute:
         a fragment copied verbatim from a result an earlier process saw as
         poisoned carries the taint label here too. That match is equality of a
-        remembered fragment, not a substring test - the file stores digests.
+        remembered fragment, not a substring test - the file stores digests. A
+        fragment of a result an earlier process derived from poisoned text
+        carries ``derived:taint:injection`` the same way.
         """
         with self._lock:
             relevant = [(fragment, labels) for (span, fragment), labels
                         in self._fragments.items() if span == span_id]
-        durable: Set[str] = set()
+        durable: List[Tuple[str, Set[str]]] = []
         if self._taint is not None:
             ledger = self._taint.get()
             if ledger is not None:
+                taint = _taint_label()
                 try:
-                    durable = ledger.digests(_scope_key(span_id))
+                    for label, scope in ((taint, _scope_key(span_id)),
+                                         (DERIVED_PREFIX + taint, _derived_scope(span_id))):
+                        remembered = ledger.digests(scope)
+                        if remembered:
+                            durable.append((label, remembered))
                 except Exception as exc:
                     self._taint.fail(exc)
         if not relevant and not durable:
             return {}
-        taint = _taint_label()
         found: Dict[str, Tuple[str, ...]] = {}
         budget = MAX_SCAN_CHARS
         for path, text in _strings(value, ""):
@@ -336,11 +515,12 @@ class FlowTracker:
                     for label in fragment_labels:
                         if label not in labels:
                             labels.append(label)
-            if durable and taint not in labels:
-                for fragment in _fragments(text):
-                    if len(fragment) >= self._min_chars and digest_of(fragment) in durable:
-                        labels.append(taint)
-                        break
+            for durable_label, remembered in durable:
+                if durable_label not in labels and any(
+                    len(fragment) >= self._min_chars and digest_of(fragment) in remembered
+                    for fragment in _fragments(text)
+                ):
+                    labels.append(durable_label)
             if labels:
                 key = path or "result"
                 found[key] = tuple(labels[:MAX_ORIGINS_PER_ARG])
@@ -477,8 +657,11 @@ def describe_origins(origins: Optional[Mapping[str, Any]]) -> List[str]:
 
 
 __all__ = [
+    "DERIVED_PREFIX",
     "FlowTracker",
     "MAX_FRAGMENTS",
+    "MAX_PENDING_CALLS",
+    "derived_labels",
     "describe_origins",
     "flow_matches",
     "get_tracker",

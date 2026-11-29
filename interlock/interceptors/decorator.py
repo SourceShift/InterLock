@@ -330,6 +330,9 @@ def _enforce(
                 engine=engine if engine is not None else get_engine(),
                 enforcement=enforcement, elapsed_us=elapsed_us,
             )
+    # The call is permitted: its result inherits what its arguments carried
+    # (see :meth:`interlock.flow.FlowTracker.remember_call`).
+    get_tracker().remember_call(event.call_id, event.origins, span_id=event.span_id)
     if get_store() is not None:
         # Placeholders become secrets only now, after the decision is final.
         packed = substitute_call(event, [list(args), dict(kwargs)], enforcement=enforcement)

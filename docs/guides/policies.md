@@ -164,6 +164,51 @@ action: `{"detector": "data_egress.network_egress_guard", "with":
 {"allowed_hosts": ["api.acme.com"], "block_origins": ["tool:fetch_url"]}}`
 denies a payload carrying fetched data even to an allowlisted host.
 
+### A rewrite keeps its origin: derived labels
+
+One rewrite the boundary can see is a guarded call, because it sees what went
+in and what came out. An agent that summarises a fetched page and emails the
+summary would otherwise launder the page: the summary shares no text with it.
+So when a guarded call's arguments carry origin labels, the result it delivers
+is also labelled `derived:<label>` for each of them. The summary of a fetched
+page carries `derived:tool:fetch_url`. A poisoned page's summary carries
+`derived:taint:injection`. A value several guarded hops from the fetch still
+carries `derived:tool:fetch_url`: a label that is already derived passes
+through unchanged, so the prefix is never nested.
+
+A selector matches a derived label only when it says so. `tool:fetch_url` does
+not match `derived:tool:fetch_url`, `taint:*` does not match
+`derived:taint:injection`, and a bare `*` matches every label, derived ones
+included. Existing rules keep their meaning. Add `"derived": true` to a `flow`
+condition to match the source either way:
+
+```json
+{"id": "no-derived-web-to-mail", "verdict": "block",
+ "reason": "derived from a fetched page",
+ "when": {"flow": {"source": "tool:fetch_url", "sink": "to", "derived": true}}}
+```
+
+`derived` must be `true` or `false`. When it is `true`, each source selector `X`
+also matches `derived:X`. A `*` source, or one that already starts with
+`derived:`, is left as it is. A selector can also name a derived label
+directly (`"source": "derived:tool:fetch_url"`). `block_origins` takes the same
+globs, so refuse copied and laundered taint together with:
+
+```json
+{"id": "no-tainted-egress", "detector": "data_egress.network_egress_guard",
+ "with": {"allowed_hosts": ["api.acme.com"],
+          "block_origins": ["taint:*", "derived:taint:*"]}}
+```
+
+Derivation is per call and over-approximate. Any labelled argument labels the
+whole result, and every label is derived, `principal:` labels included. The
+link is the call's `call_id`. `@guard`, `guard_mcp_session` and the framework
+adapters pass one id to both halves of a call. A direct `enforce_tool_call` /
+`enforce_tool_result` caller must do the same, and a result with no id, or
+whose call was evicted, inherits nothing. A paraphrase the model writes in its
+own output, between two calls, is still not seen. `FlowTracker(derive=False)`
+turns derivation off.
+
 ### A poisoned result is untrusted whole
 
 Provenance names the tool. It cannot tell a trusted page from a page whose
@@ -195,12 +240,25 @@ interlock hook --agent claude-code --flow-state /var/lib/interlock/taint.db
 The flag (or `$INTERLOCK_FLOW_STATE`) writes the fragments of a poisoned
 result to a SQLite file, as SHA-256 **digests** — never the text — and the next
 process recognises a fragment copied verbatim before a rule decides. Only this
-label is persisted: every other origin is recomputed from the call itself. The
+label, and its derived form below, is persisted: every other origin is
+recomputed from the call itself. The
 recognised unit is a fragment the tracker already records — a line, or an
 alphanumeric token of at least 16 characters — so a copied line, key or
 identifier is caught and a paraphrase is not. The file takes the same bounds as
-every other ledger: 512 digests per session, the stalest evicted first, mode
-`0600`, created on the first poisoned result rather than at load.
+every other ledger: 512 digests per scope, the stalest evicted first, mode
+`0600`, created on the first poisoned result rather than at load. Derived taint
+is kept in a second scope of its own, so one session can hold up to 1 024 digests
+and use two of the ledger's scopes.
+
+A hook host derives too, but only from what a single process can see. The call's
+memory does not survive to its PostToolUse, so the result is labelled from the
+payload's own `tool_input`, whose origins are recomputed there. In a fresh
+process the only origin visible in that input is the durable taint label. So
+`derived:taint:injection` is the one derived label a hook host carries from one
+call to the next. A tool that summarises a poisoned page has its result's
+fragments written under a separate scope of the same file, and they read back
+as `derived:taint:injection`, not as `taint:injection`. Every other derived
+label lives only as long as the process that recorded it, as `tool:` labels do.
 
 ## Sequence: what came before
 

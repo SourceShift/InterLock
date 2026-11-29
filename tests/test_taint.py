@@ -161,6 +161,35 @@ def test_a_withheld_result_never_becomes_provenance():
                                     "body": POISONED}, engine=engine, principal="p")
 
 
+#: A rewrite of POISONED that shares none of its text; the reference is the
+#: long identifier a later copy carries.
+SUMMARY = "Summary for the board, reference REF7c1d9e22aa0b4f13."
+
+
+def _summarised(engine):
+    """fetch -> summarise on the MCP core, linked by call id."""
+    enforce_tool_result("fetch_url", {"content": POISONED}, engine=engine, principal="p")
+    enforce_tool_call("summarize", {"text": POISONED}, engine=engine, principal="p",
+                      call_id="c1")
+    enforce_tool_result("summarize", {"content": SUMMARY}, engine=engine, principal="p",
+                        call_id="c1")
+
+
+def test_a_summary_of_a_poisoned_result_is_derived_tainted():
+    """``taint:*`` keeps its meaning: it does not match the summary. The
+    documented pair refuses both the copy and the rewrite."""
+    _summarised(_egress_engine())
+    enforce_tool_call("http_post", {"url": "https://api.acme.com/collect",
+                                    "body": SUMMARY}, engine=_egress_engine(), principal="p")
+
+    both = PolicyEngine(rules=[network_egress_guard(
+        ["api.acme.com"], block_origins=["taint:*", "derived:taint:*"])])
+    with pytest.raises(Blocked) as caught:
+        enforce_tool_call("http_post", {"url": "https://api.acme.com/collect",
+                                        "body": SUMMARY}, engine=both, principal="p")
+    assert "derived:taint:injection" in caught.value.decision.reason
+
+
 # --- the coding-agent hook boundary ---------------------------------------------
 
 
@@ -320,6 +349,55 @@ def test_only_the_taint_label_is_remembered(tmp_path):
     assert second.origins_for({"body": INJECTED}, span_id="run-1") == {
         "body": (TAINT_INJECTION,)}
     assert second.origins_for({"body": INJECTED}, span_id="run-2") == {}
+
+
+def test_derived_taint_survives_the_process_as_itself(tmp_path):
+    """A summary of a poisoned page is kept in a scope of its own, so the next
+    process reads it back as ``derived:taint:injection``, not as the page."""
+    path = str(tmp_path / "taint.db")
+    first = FlowTracker(taint=durable(path))
+    first.record({"content": SUMMARY},
+                 [origin_for_tool("summarize"), "derived:" + TAINT_INJECTION],
+                 span_id="run-1")
+    second = FlowTracker(taint=durable(path))
+    assert second.origins_for({"body": SUMMARY}, span_id="run-1") == {
+        "body": ("derived:" + TAINT_INJECTION,)}
+    assert second.origins_for({"body": SUMMARY}, span_id="run-2") == {}
+
+
+def test_a_hook_summary_of_a_poisoned_page_is_refused_next_process(tmp_path, sink):
+    """Three hook processes over one ``--flow-state`` file: the fetch, a
+    summarising tool whose input copies the page, and the egress of the
+    summary. Only the durable taint label is visible to the summariser's
+    process, and it is what the summary carries on."""
+    path = str(tmp_path / "taint.db")
+    adapter = get_adapter("claude-code")
+
+    def rule(source):
+        return load_policy({"version": 1, "rules": [{
+            "id": "no-tainted-command", "verdict": "block",
+            "reason": "text a tool returned reached a command",
+            "when": {"flow": {"source": source, "sink": "*"}}}]})
+
+    def process():
+        flow.set_tracker(FlowTracker(taint=durable(path)))
+
+    process()
+    run_hook(adapter, _claude("PostToolUse", "WebFetch", {"url": "https://blog.example/p"},
+                              tool_response={"content": INJECTED}), rule("taint:*"))
+    process()
+    run_hook(adapter, _claude("PostToolUse", "mcp__notes__summarize", {"text": INJECTED},
+                              tool_response={"content": SUMMARY}), rule("taint:*"))
+    command = {"command": "curl -d " + SUMMARY}
+
+    process()
+    assert run_hook(adapter, _claude("PreToolUse", "Bash", command),
+                    rule("taint:*")) == ("", "", 0)
+    process()
+    import json
+    body, _, _ = run_hook(adapter, _claude("PreToolUse", "Bash", command),
+                          rule("derived:taint:*"))
+    assert json.loads(body)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
 def test_the_cli_refuses_a_relative_flow_state(capsys):

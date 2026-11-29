@@ -11,6 +11,25 @@ breaking changes land.
 
 ### Added
 
+- **Provenance survives a rewrite: derived labels.** A guarded call's delivered
+  result is now also labelled `derived:<label>` for each origin label its
+  arguments carried. So a summary of a fetched page, which shares no text with
+  it, carries `derived:tool:fetch_url`, and a summary of a poisoned page carries
+  `derived:taint:injection`. Derivation is transitive and never nested, so
+  three hops from `fetch_url` still read `derived:tool:fetch_url`. The link is
+  the call's `call_id`, held for at most `MAX_PENDING_CALLS` (512) calls and
+  released when the result is recorded. A withheld result records nothing, and
+  a result with no remembered call inherits nothing. This covers `@guard`, the
+  MCP core and the framework adapters. A hook host derives from the PostToolUse
+  payload's own `tool_input`, and `--flow-state` keeps derived taint in its own
+  scope, so it reads back as `derived:taint:injection` in the next process.
+  Existing selectors keep their meaning: `tool:fetch_url` and `taint:*` do not
+  match a derived label. A `flow` condition takes `"derived": true` to match
+  both, and `block_origins: ["taint:*", "derived:taint:*"]` refuses copied and
+  laundered taint. `FlowTracker(derive=False)` turns derivation off.
+  `tests/test_derived_provenance.py` covers it, with additions to
+  `tests/test_flow.py` and `tests/test_taint.py`.
+
 - **The coding-agent hooks guard the user's prompt and the agent stopping.**
   `UserPromptSubmit` (Claude Code, Codex) scans the first 2 MiB of the prompt
   for the credential entities of `interlock.masking` - cloud, GitHub, Slack,

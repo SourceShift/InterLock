@@ -717,10 +717,23 @@ previous one) and is how a test isolates a run. Its public methods are:
 |---|---|
 | `record(value, origins, span_id=None)` | Remember every distinctive string under `value` as coming from `origins`. |
 | `origins_for(value, span_id=None)` | Argument path → origins present in `value`, for the same span. |
-| `reset()` | Forget every fragment. |
+| `remember_call(call_id, origins, span_id=None)` | Hold the `derived:` labels a permitted call's result will inherit from its argument origins. |
+| `take_call(call_id, span_id=None)` | Return and release the labels held for `call_id`; empty when none were held. |
+| `derived_from(origins)` | The `derived:` labels for an origin map; empty when derivation is off. |
+| `reset()` | Forget every fragment and pending call. |
 
 A span keeps concurrent runs from tainting each other. Events with no span
 share one bucket, which is the right scope for an ad-hoc caller.
+
+`FlowTracker(derive=True)` is the default. A guarded call's delivered result
+is labelled `derived:<label>` for each label its arguments carried, so a
+summary of a fetched page carries `derived:tool:fetch_url`. A label that is
+already derived is not prefixed again. `derive=False` turns this off. The
+boundaries call `remember_call` once a call is permitted and `take_call` when
+its result arrives, linked by the call's `call_id`. At most
+`interlock.flow.MAX_PENDING_CALLS` (512) calls are held, the oldest dropped
+first. A result with no `call_id`, or whose call was dropped, inherits nothing.
+`interlock.flow.derived_labels(labels)` is the label mapping on its own.
 
 ### `flow_matches`
 
