@@ -11,6 +11,32 @@ breaking changes land.
 
 ### Added
 
+- **Business invariants: rules compare arguments, results and facts.** "Refund
+  at most what the order cost", "only this agent's orders" and "the refund the
+  tool reports is the refund we asked for" can now be written as data. A
+  condition's value may be a reference: `{"arg": "order_total"}`,
+  `{"field": "principal"}`, `{"call": "amount"}` (a result rule reading the
+  arguments of the call it answers) or `{"literal": ...}`. A `fact` condition,
+  `{"fact": "order_owner", "of": {"arg": "order_id"}, "eq": {"field":
+  "principal"}}`, asks a callable registered with
+  `interlock.register_fact(name, fn, *, timeout_s=1.0)`, or a `"facts"` table
+  the policy declares, and tests the answer. Conditions are three-valued: an
+  absent argument, an unset field, a number compared with a string, or a fact
+  that raised, timed out or is not registered leaves the test unresolved.
+  `all`/`any`/`not` follow Kleene logic, and a rule whose `when` is unresolved
+  escalates, whatever its verdict, with the reason `could not evaluate <rule
+  id>: <what was missing>`. Neither reasons nor receipts carry a value or an
+  answer. A lookup runs on a daemon thread and is abandoned, not killed, after
+  `timeout_s`. Each fact is asked once per event. Tables belong to the engine
+  that loaded them, and no load publishes them. An overlay may not declare
+  one, a signed artifact refuses a document with one, and `interlock policy
+  check --json` lists the tables a registered callable shadows. Results read
+  their call from a bounded per-call memory in process (512 calls, oldest
+  first, released when the result is decided, and held only once a rule that
+  reads its call is loaded) and from `tool_input` in a hook
+  host. The native planner declines every new form, so Python decides them. A
+  rule with no reference and no fact decides exactly as before.
+
 - **`interlock policy starter`: a reviewable first policy from tool listings.**
   Writing a first policy means naming every tool and deciding what each one
   does, but an MCP server already publishes most of that in its `tools/list`

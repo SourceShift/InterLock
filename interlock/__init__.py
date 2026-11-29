@@ -13,6 +13,7 @@ from typing import Any, List, Optional
 
 from . import brace
 from . import contracts
+from . import facts
 from . import sink
 from . import vocabulary
 from ._runtime import get_engine, set_engine
@@ -39,6 +40,7 @@ from .context import (
 from .contracts import Violation, register_contract, unchecked, validate
 from .enforce import Blocked, Decision, NotApproved, Verdict
 from .event import SensorEvent, new_call_id
+from .facts import register_fact, unregister_fact
 from .flow import FlowTracker, flow_matches, origin_for_tool, record_origin
 from .interceptors import (
     guard_adk_tool_loop,
@@ -117,6 +119,9 @@ __all__ = [
     "Violation",
     "unchecked",
     "register_contract",
+    "facts",
+    "register_fact",
+    "unregister_fact",
     "__version__",
 ]
 

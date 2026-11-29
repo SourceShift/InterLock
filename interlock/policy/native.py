@@ -143,6 +143,9 @@ def plan_for_with_reason(
         # list removes rules that the documents still contain.
         if document.get("overlay") or document.get("extends") or document.get("disable"):
             return None, "engine document uses overlay, extends or disable"
+        # Fact tables are answered by the Python engine only.
+        if "facts" in document:
+            return None, "engine document declares 'facts'"
         raw_rules = document.get("rules", [])
         if not isinstance(raw_rules, list):
             return None, "engine document rules are not a list"
@@ -308,6 +311,11 @@ def _test(raw: Mapping[str, Any], subject: str, name: Any) -> Optional[Mapping[s
         return None
     op = operators[0]
     value = raw[op]
+    # An object value is a reference ({"arg": ...}, {"field": ...}, ...) or a
+    # wrapped literal, decided three-valued in Python; compared here as a
+    # literal object, an `eq` reference would never match.
+    if isinstance(value, Mapping):
+        return None
     if op == "exists" and not isinstance(value, bool):
         return None
     if op in ("gt", "ge", "lt", "le") and (

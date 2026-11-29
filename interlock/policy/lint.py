@@ -25,8 +25,14 @@ the reason a reader could verify by hand:
     action an unconditional ``block`` rule refuses for every call can never be
     discharged, so every run that opens the obligation is eventually refused.
 
+``fact-shadowed``
+    A ``"facts"`` table names a fact a callable registered in this process
+    answers instead (:func:`interlock.facts.register_fact` wins a clash), so
+    the table is never read. A fresh process has registered nothing, so this
+    shows only where the facts are registered.
+
 What this pass deliberately does not do: it does not reason about arguments,
-provenance selectors, detector semantics, or ``extends``/``disable``/
+references or fact answers, provenance selectors, detector semantics, or ``extends``/``disable``/
 ``overlay`` (the rules written in the file being linted are the rules it sees -
 lint an overlay on its own to check it). Detectors are opaque - their verdicts
 are decided at run time - so a detector can only be the *subject* of a finding,
@@ -46,9 +52,11 @@ UNSATISFIABLE = "unsatisfiable"
 SHADOWED = "shadowed"
 #: A required action is blocked for every call, so the requirement is dead.
 CONTRADICTS = "contradicts-requirement"
+#: A registered callable answers a fact this document's table declares.
+FACT_SHADOWED = "fact-shadowed"
 
-__all__ = ["CONTRADICTS", "Finding", "SHADOWED", "UNSATISFIABLE", "lint_document",
-           "lint_file"]
+__all__ = ["CONTRADICTS", "FACT_SHADOWED", "Finding", "SHADOWED", "UNSATISFIABLE",
+           "lint_document", "lint_file"]
 
 
 @dataclass(frozen=True)
@@ -234,6 +242,17 @@ def lint_document(doc: Mapping[str, Any], *, quarantined: Sequence[str] = (),
                     "it requires {!r}, but rule {!r} blocks every {!r} call - the "
                     "requirement can never be met".format(action, blocker, action),
                     path))
+
+    # 4. A fact table a registered callable answers instead.
+    tables = doc.get("facts")
+    if isinstance(tables, Mapping):
+        from .. import facts as _facts  # local: lint stays importable on its own
+
+        for name in _facts.shadowed(name for name in tables if isinstance(name, str)):
+            findings.append(Finding(
+                FACT_SHADOWED, "facts.{}".format(name),
+                "a callable registered for fact {!r} answers instead of this table, "
+                "so the table is never read".format(name), path))
     return findings
 
 

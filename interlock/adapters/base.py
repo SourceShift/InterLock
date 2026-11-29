@@ -44,6 +44,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .. import facts as _facts
 from ..enforce import MAX_REMEDIATION, Decision, Verdict
 from ..event import SensorEvent, result_payload, strip_trust_labels
 from ..flow import get_tracker, origin_for_principal, origin_for_tool
@@ -603,7 +604,10 @@ def _decide_result(adapter: Adapter, call: HookCall, engine: Any, enforcement: s
                         cwd=call.cwd,
                         origins=get_tracker().origins_for(view, span_id=call.session_id))
     started = time.perf_counter()
-    decision = engine.evaluate(event)
+    # The payload repeats the call's input: a result rule's ``{"call": ...}``
+    # reads it there (model-supplied, so trust keys are stripped first).
+    with _facts.call_arguments(call.call_id, strip_trust_labels(call.tool_input)):
+        decision = engine.evaluate(event)
     elapsed = int((time.perf_counter() - started) * 1_000_000)
     epoch = epoch_of(engine, event)
     artifact = _policy_artifact(engine)
@@ -657,7 +661,8 @@ def _decide_failure(adapter: Adapter, call: HookCall, engine: Any,
                         principal=call.agent, span_id=call.session_id,
                         call_id=call.call_id, phase="result", cwd=call.cwd)
     started = time.perf_counter()
-    decision = engine.evaluate(event)
+    with _facts.call_arguments(call.call_id, strip_trust_labels(call.tool_input)):
+        decision = engine.evaluate(event)
     elapsed = int((time.perf_counter() - started) * 1_000_000)
     epoch = epoch_of(engine, event)
     artifact = _policy_artifact(engine)

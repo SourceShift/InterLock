@@ -4,8 +4,8 @@ Every public name you can import, with its real signature. Use this page to look
 things up. To learn how the pieces fit together, start with
 [concepts](../concepts.md) and the guides linked from each section.
 
-Everything up to and including the [tool contracts](#tool-contracts) is
-importable straight from `interlock`.
+Everything up to and including the [facts](#facts) is importable straight from
+`interlock`.
 Scopes, receipts, the sandbox, and the testing helpers live in subpackages, and
 each section says which one.
 
@@ -27,6 +27,7 @@ each section says which one.
   `in_class`, `members`, `register`, `classify_listing`
 - [Tool contracts](#tool-contracts): `validate`, `Violation`, `unchecked`,
   `register_contract`
+- [Facts](#facts): `facts`, `register_fact`, `unregister_fact`
 - [Scopes](#scopes-interlockpolicy): `interlock.policy`
 - [Receipts](#receipts-interlocksink-and-interlockreceipt): `interlock.sink`,
   `interlock.receipt`
@@ -1088,6 +1089,61 @@ schema = {"type": "object", "additionalProperties": False,
 contract = register_contract("issue_refund", input=schema, source="billing")
 engine = PolicyEngine([tool_contract_guard()])   # the rule that enforces it
 ```
+
+---
+
+## Facts
+
+Guide: [business invariants](../guides/policies.md#business-invariants).
+
+`interlock.facts` answers the questions a policy's `fact` condition asks: who
+owns an order, what it cost, whether a customer is on hold. An answer comes
+from a callable registered here or, failing that, from a static table the
+evaluating policy declares under `"facts"`; a registered callable wins over a
+table of the same name. A table belongs to the engine that loaded it and is
+in force only while that engine evaluates, so no load publishes one.
+
+A lookup that raises, times out, or names a fact nobody registered is
+*unresolved*, and the rule that asked escalates with the reason
+`could not evaluate <rule id>: <what was missing>`. A callable that returns
+`None` has no answer, which is a result, not an error. An answer is compared
+and dropped: no receipt, reason or log line carries it. Inside one evaluation
+each fact is asked once per set of operands.
+
+### `register_fact`
+
+```python
+register_fact(name, fn, *, timeout_s=1.0) -> None
+```
+
+Answers the fact `name` with `fn(*operands)`, replacing any callable
+registered under that name. `fn` runs on a daemon worker thread in a copy of
+the caller's context, so it sees the span and principal of the call being
+judged. After `timeout_s` seconds the lookup stops waiting and is unresolved.
+The thread is abandoned, not killed: Python cannot stop a thread, so a hung
+lookup keeps its thread until it returns. Once 16 lookups of one fact are
+still running after their timeout, the next one times out at once.
+Registering the fact again does not reset that count.
+
+Raises `ValueError` for a name that is not 1-128 characters of
+`[A-Za-z0-9_.:/-]`, a coroutine function or a `timeout_s` that is not a
+positive number, and `TypeError` when `fn` is not callable.
+
+```python
+from interlock import register_fact
+
+owners = {"ORD-1": "acme/agent1"}
+register_fact("order_owner", owners.get, timeout_s=0.5)
+```
+
+### `unregister_fact`
+
+```python
+unregister_fact(name) -> bool
+```
+
+Forgets the callable registered for `name`, and returns whether there was
+one. A policy table of the same name answers again from the next lookup.
 
 ---
 

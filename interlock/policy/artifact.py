@@ -267,6 +267,8 @@ def build_documents_engine(documents: Any) -> Optional[Any]:
     (an action under ``"tools"`` mapped to an object rather than a list of
     argument names): dropped, it would turn every refusal it makes into an
     allow. The list form only feeds load-time typo checks and stays accepted.
+    A ``"facts"`` table refuses it too: dropped, every rule asking that fact
+    would escalate as unregistered.
     """
     from .declarative import load_policy
 
@@ -283,6 +285,12 @@ def build_documents_engine(documents: Any) -> Optional[Any]:
                 "invalid_documents",
                 "document {} declares a 'vocabulary', which a signed artifact "
                 "does not carry".format(index),
+            )
+        if "facts" in document:
+            raise ArtifactError(
+                "invalid_documents",
+                "document {} declares 'facts', which a signed artifact does not "
+                "carry".format(index),
             )
         tools = document.get("tools")
         if isinstance(tools, Mapping) and any(

@@ -52,6 +52,10 @@ code. A condition is one of:
   level down. ``"derived": true`` also matches *source* behind ``derived:``
   (a value a guarded call produced from it, such as a summary of a fetched
   page); without it ``tool:fetch_url`` does not match ``derived:tool:fetch_url``.
+- ``{"fact": NAME, "of": OPERAND | [OPERANDS], OP: VALUE}`` - ask a fact (see
+  :mod:`interlock.facts`) about the operands, then test its answer;
+  ``"exists": true`` asks whether it has one. An operand is a reference (below)
+  or a JSON scalar
 
 A rule's ``"on"`` key (an action name, a list, ``{"glob": ...}`` or
 ``{"class": ...}``) limits it to those actions; it is how a catalogued
@@ -60,6 +64,46 @@ detector, which scans every string argument, is pointed at the shell tool only.
 and OP is one of ``eq ne in not_in gt ge lt le contains startswith endswith
 matches glob exists``. Lookups only index dicts and lists; nothing reaches an
 attribute, so a hostile file cannot walk from an event into the interpreter.
+
+**References.** Wherever an operator takes a value, the value may instead be a
+reference: ``{"arg": PATH}`` (another argument of the same event, checked
+against a known tool schema like any ``arg``), ``{"field": F}`` (an event
+field), ``{"call": PATH}`` (only in a ``"phase": "result"`` rule: an argument of
+the call the result answers; in a call-phase rule it fails the load) or
+``{"literal": X}`` (X itself, for a literal object shaped like a reference). Any
+other object is an error: it is almost certainly a typo. ``gt``/``ge``/``lt``/
+``le`` compare a number with a number or a string with a string; ``eq``/``ne``
+compare JSON values (``true`` is not ``1``); ``in``/``not_in`` need a list;
+``contains``/``startswith``/``endswith`` need strings (``contains`` also reads a
+list). ``exists``, ``glob`` and ``matches`` take no reference: a pattern is
+written in the policy, never read from the model.
+
+**Three values.** A test with a reference or a fact can be *unresolved*: an
+argument it names is absent, an event field it names is not set, the two sides
+cannot be compared, the result's call is not known, or the fact is not
+registered, raised or timed out. ``all``, ``any`` and ``not`` follow Kleene
+logic - ``all`` is false if any part is false, else unresolved if any part is;
+``any`` is true if any part is true, else unresolved if any part is; ``not``
+keeps unresolved - and a rule whose ``when`` is unresolved fires as ESCALATE,
+whatever its own verdict, with the reason ``could not evaluate <rule id>:
+<what was missing>`` (``argument order_total is absent``, ``fact order_owner
+timed out``). A reason names arguments and facts, never a value or an answer.
+A test with neither a reference nor a fact is never unresolved, so every such
+rule decides exactly as it always has.
+
+**Facts.** A top-level ``"facts"`` section declares static tables a ``fact``
+condition can ask, data only::
+
+    "facts": {"order_owner": {"table": {"ORD-1": "acme/agent1"}}}
+
+A table answers its one string operand; no row is no answer (``null``). A
+callable registered with :func:`interlock.facts.register_fact` under the same
+name wins, and :func:`check_policy_file` lists the tables it shadows. Like the
+contracts, the tables belong to the engine (:attr:`DeclarativeEngine.facts`),
+are in force only while it evaluates and are never published. A file it
+``"extends"`` may declare tables too, but two documents may not declare
+different tables for one name, and a signed artifact refuses a document that
+declares any.
 
 **The vocabulary.** A policy maps its own tool names into the built-in classes
 with a top-level ``"vocabulary"`` section, ``{ACTION: CLASS | [CLASSES]}``;
@@ -138,7 +182,8 @@ artifact does not carry contracts and refuses a document that declares one.
   are not known at load time), may not redefine or persist a tool schema, may
   not declare a tool contract, and may not declare a ``"vocabulary"``:
   classifying a tool takes it out of ``unclassified``, which could silence an
-  escalation. It is ignored until trusted by content hash (see
+  escalation. Nor may it declare ``"facts"``: a table answer could turn a
+  block into an allow. It is ignored until trusted by content hash (see
   :mod:`interlock.policy.trust`).
 
 The combining logic is the engine's and is not configurable: a BLOCK wins, an
@@ -155,6 +200,7 @@ import importlib
 import inspect
 import json
 import logging
+import math
 import os
 import pkgutil
 import re
@@ -163,6 +209,7 @@ import time
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .. import contracts as _contracts
+from .. import facts as _facts
 from .. import vocabulary
 from ..actions import canonical_action, canonical_actions, command_values
 from ..enforce import MAX_REMEDIATION, Decision, Verdict
@@ -199,7 +246,7 @@ _RULE_KEYS = frozenset(
      "remediation"}
 )
 _DOC_KEYS = frozenset({"version", "name", "description", "extends", "rules", "disable", "tools",
-                       "channel", "license", "provenance", "vocabulary"})
+                       "channel", "license", "provenance", "vocabulary", "facts"})
 _OVERLAY_KEYS = frozenset({"version", "name", "description", "rules", "widen", "tools"})
 
 #: Longest regex a ``matches`` condition may use, and the longest string it scans.
@@ -309,9 +356,9 @@ class DeclarativeEngine(PolicyEngine):
     ``quarantined`` lists ``"rule-id: why"`` for every rule skipped as invalid.
     ``overlays`` reports each overlay considered and whether it was applied.
     ``epoch`` hashes the effective documents, so it is stable across processes
-    for the same files. ``vocabulary`` and ``contracts`` are the documents'
-    action vocabulary and tool contracts, in force while this engine
-    evaluates and only then.
+    for the same files. ``vocabulary``, ``contracts`` and ``facts`` are the
+    documents' action vocabulary, tool contracts and fact tables, in force
+    while this engine evaluates and only then.
     """
 
     def __init__(self, rules: Sequence[Rule], *, documents: Sequence[Mapping[str, Any]],
@@ -321,7 +368,8 @@ class DeclarativeEngine(PolicyEngine):
                  watch: Optional[float] = None, files: Sequence[str] = (),
                  shadow_rules: Sequence[Rule] = (),
                  vocabulary_layer: Optional[Mapping[str, Any]] = None,
-                 contracts_layer: Optional[Mapping[str, Any]] = None) -> None:
+                 contracts_layer: Optional[Mapping[str, Any]] = None,
+                 facts_layer: Optional[Mapping[str, Any]] = None) -> None:
         super().__init__(list(rules))
         #: Rules installed through ``add_rule``. They are part of the running
         #: policy, not of a document, so a reload re-appends them after the
@@ -340,6 +388,7 @@ class DeclarativeEngine(PolicyEngine):
         self._content_epoch = _content_epoch(self.documents)
         self._set_vocabulary(vocabulary_layer)
         self._set_contracts(contracts_layer)
+        self._set_facts(facts_layer)
         # Shadow rules (``"mode": "shadow"``, set by the mesh subscriber for a
         # rule inside its monitor window) are evaluated after the real decision
         # and never change it. What they would have decided is logged, counted
@@ -366,9 +415,10 @@ class DeclarativeEngine(PolicyEngine):
         """
         from . import native as native_policy
 
-        if self.contracts:
+        if self.contracts or self.facts:
             # The native plan is built from the documents' rules, and the
             # contract rules are not among them: it would skip the contracts.
+            # Fact tables are answered here, in Python, and nowhere else.
             self._native_plan = None
             return
         self._native_plan = native_policy.build(self) if native_policy.enabled() else None
@@ -385,6 +435,13 @@ class DeclarativeEngine(PolicyEngine):
         #: this engine evaluates, and only then; never published.
         self._contracts_index = _contracts.closed(layer)
         self.contracts: Dict[str, Any] = dict(self._contracts_index)
+
+    def _set_facts(self, layer: Optional[Mapping[str, Any]]) -> None:
+        #: The documents' ``"facts"`` tables, name -> read-only table ({} for
+        #: none). In force while this engine evaluates, and only then; never
+        #: published. A callable registered under the same name wins.
+        self._facts_index = _facts.closed(layer)
+        self.facts: Dict[str, Mapping[str, Any]] = dict(self._facts_index)
 
     @property
     def epoch(self) -> str:  # type: ignore[override]
@@ -421,6 +478,8 @@ class DeclarativeEngine(PolicyEngine):
         self._vocabulary_index = fresh._vocabulary_index
         self.contracts = fresh.contracts
         self._contracts_index = fresh._contracts_index
+        self.facts = fresh.facts
+        self._facts_index = fresh._facts_index
         self._files = list(fresh._files) or self._files
         self._stamps = _stamps(self._files)
         self.reload_at = fresh.reload_at
@@ -448,12 +507,16 @@ class DeclarativeEngine(PolicyEngine):
         # replaces any outer one: the policy evaluating is the one whose map
         # counts. Entered after the reload check, so a reload's map applies to
         # the event that triggered it. Its tool contracts are the contracts'
-        # policy layer the same way.
+        # policy layer the same way, and its fact tables the facts' one; each
+        # fact is asked once per event (the memo outlives neither).
         token = vocabulary._enter(self._vocabulary_index)
         held = _contracts._enter(self._contracts_index)
+        tables = _facts._enter(self._facts_index)
         try:
-            return self._evaluate(event)
+            with _facts.memoized():
+                return self._evaluate(event)
         finally:
+            _facts._exit(tables)
             _contracts._exit(held)
             vocabulary._exit(token)
 
@@ -569,7 +632,8 @@ def load_policy(doc: Mapping[str, Any], *, source: str = "<policy>",
 
     Tool contracts (the contract form of ``"tools"``) are kept on the engine
     the same way (:attr:`DeclarativeEngine.contracts`), and no load ever
-    publishes them, :func:`load_policy_file` included.
+    publishes them, :func:`load_policy_file` included. Neither does any load
+    publish a ``"facts"`` table (:attr:`DeclarativeEngine.facts`).
     """
     return _load_policy(doc, source=source, overlays=overlays, base_dir=base_dir,
                         publish=False)
@@ -587,6 +651,7 @@ def _load_policy(doc: Mapping[str, Any], *, source: str,
                 doc, source, base_dir, depth=0)
             declared = _policy_vocabulary(documents)
             contracts = _policy_contracts(documents)
+            tables = _policy_facts(documents)
             if contracts:
                 # Before the overlays, so none can replace or widen them.
                 rules, quarantined, locked = _with_contract_rules(rules, quarantined, locked)
@@ -605,7 +670,8 @@ def _load_policy(doc: Mapping[str, Any], *, source: str,
             shadow = [r.rule for r in rules if r.shadow]
             engine = DeclarativeEngine(compiled, documents=documents, quarantined=quarantined,
                                        locked=locked, overlays=applied, shadow_rules=shadow,
-                                       vocabulary_layer=declared, contracts_layer=contracts)
+                                       vocabulary_layer=declared, contracts_layer=contracts,
+                                       facts_layer=tables)
             # Last, once nothing can fail: a load that raised above leaves the
             # previous policy layer in force.
             if publish:
@@ -832,6 +898,35 @@ def _policy_contracts(documents: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     return merged
 
 
+def _policy_facts(documents: Sequence[Mapping[str, Any]]) -> Dict[str, Mapping[str, Any]]:
+    """Every document's ``"facts"`` tables, name -> read-only table, parent
+    first. A malformed section fails the whole load, and so do two documents
+    declaring different tables for one name: a file that extends another must
+    not quietly change who owns an order."""
+    merged: Dict[str, Mapping[str, Any]] = {}
+    origin: Dict[str, str] = {}
+    for document in documents:
+        if "facts" not in document:
+            continue
+        where = str(document.get("source", "<policy>"))
+        try:
+            tables = _facts.compile_tables(document["facts"])
+        except ValueError as exc:
+            raise PolicyError(str(exc), where) from None
+        for name, table in tables.items():
+            if name in merged and dict(merged[name]) != dict(table):
+                raise PolicyError(
+                    "facts[{!r}]: {} already declares a different table for this "
+                    "fact".format(name, origin[name]), where)
+            merged[name] = table
+            origin.setdefault(name, where)
+    shadowed = _facts.shadowed(merged)
+    if shadowed:
+        _log.warning("interlock: a registered fact answers instead of the policy table: %s",
+                     ", ".join(shadowed))
+    return merged
+
+
 def _with_contract_rules(rules: List["_Compiled"], quarantined: List[str],
                          locked: List[str]) -> Tuple[List["_Compiled"], List[str], List[str]]:
     """Put the two contract rules first, quarantining a rule that took an id
@@ -963,6 +1058,11 @@ def _compile_overlay(overlay: Mapping[str, Any], name: str,
             "an overlay may not declare 'vocabulary': classifying a tool takes it out "
             "of 'unclassified', which could silence an escalation, and an overlay may "
             "only tighten; map tools in the base policy", name)
+    if "facts" in overlay:
+        raise PolicyError(
+            "an overlay may not declare 'facts': a table answer decides whether a "
+            "rule fires, so it could turn a block into an allow, and an overlay may "
+            "only tighten; declare tables in the base policy", name)
     _check_keys(overlay, _OVERLAY_KEYS, name, "overlay")
     with _tool_schemas_lock:
         # A new action an overlay declares is visible while its own rules
@@ -1108,7 +1208,8 @@ def _compile_rule(raw: Any, where: str) -> _Compiled:
         raise PolicyError("'phase' must be 'call' or 'result'", where)
     if "when" not in raw:
         raise PolicyError("a rule needs 'when' (or 'detector')", where)
-    condition = _compile_condition(raw["when"], where + " when", actions=scope_names)
+    condition = _compile_condition(raw["when"], where + " when", actions=scope_names,
+                                   phase=phase)
     if scope is not None:
         condition = _all([scope, condition])
     modified: Optional[Dict[str, Any]] = None
@@ -1128,6 +1229,10 @@ def _compile_rule(raw: Any, where: str) -> _Compiled:
             return Decision.block(
                 "rule {} failed to evaluate ({}), denied fail-closed".format(
                     rule_id, type(exc).__name__), rule_id)
+        if isinstance(hit, Unresolved):
+            # Could not say: a human decides, whatever this rule's verdict.
+            return Decision.escalate("could not evaluate {}: {}".format(rule_id, hit.missing),
+                                     rule_id)
         if not hit:
             return None
         attributed = getattr(hit, "name", None)
@@ -1313,11 +1418,29 @@ class Hit:
         return True
 
 
-Condition = Callable[[SensorEvent], Any]  # returns a Hit or False
+class Unresolved:
+    """A condition that could not be evaluated, and what was missing.
+
+    ``missing`` names arguments, fields and facts, never a value. It has no
+    truth value: a consumer that forgot to ask ``isinstance`` raises, and
+    the rule's fail-closed wrapper turns that into a block, never an allow.
+    """
+
+    __slots__ = ("missing",)
+
+    def __init__(self, missing: str) -> None:
+        self.missing = missing
+
+    def __bool__(self) -> bool:
+        raise TypeError("an unresolved condition has no truth value")
+
+
+Condition = Callable[[SensorEvent], Any]  # returns a Hit, False or Unresolved
 _MISSING = object()
 
 
-def _compile_condition(raw: Any, where: str, actions: Optional[FrozenSet[str]]) -> Condition:
+def _compile_condition(raw: Any, where: str, actions: Optional[FrozenSet[str]], *,
+                       phase: str = "call") -> Condition:
     if not isinstance(raw, dict) or not raw:
         raise PolicyError("a condition must be a non-empty object", where)
     if "all" in raw or "any" in raw:
@@ -1327,13 +1450,13 @@ def _compile_condition(raw: Any, where: str, actions: Optional[FrozenSet[str]]) 
         if not isinstance(parts, list) or not parts:
             raise PolicyError("{!r} needs a non-empty list".format(key), where)
         scoped = _actions_in(parts) if key == "all" else actions
-        subs = [_compile_condition(p, "{}.{}[{}]".format(where, key, i), scoped or actions)
+        subs = [_compile_condition(p, "{}.{}[{}]".format(where, key, i), scoped or actions,
+                                   phase=phase)
                 for i, p in enumerate(parts)]
         return _all(subs) if key == "all" else _any(subs)
     if "not" in raw:
         _check_keys(raw, frozenset({"not"}), where, "condition")
-        sub = _compile_condition(raw["not"], where + ".not", actions)
-        return lambda event: False if sub(event) else Hit()
+        return _not(_compile_condition(raw["not"], where + ".not", actions, phase=phase))
     if "action" in raw and "field" not in raw and "arg" not in raw:
         _check_keys(raw, frozenset({"action"}), where, "condition")
         return _action_condition(raw["action"], where)
@@ -1353,32 +1476,59 @@ def _compile_condition(raw: Any, where: str, actions: Optional[FrozenSet[str]]) 
     if "flow" in raw:
         _check_keys(raw, frozenset({"flow"}), where, "condition")
         return _flow_condition(raw["flow"], where, actions)
+    if "fact" in raw:
+        return _fact_condition(raw, where, actions, phase)
     if "field" in raw or "arg" in raw:
-        return _test_condition(raw, where, actions)
+        return _test_condition(raw, where, actions, phase)
     raise PolicyError("unknown condition; use all/any/not/action/class/field/arg/"
-                      "intent/sql/a2a/flow", where)
+                      "intent/sql/a2a/flow/fact", where)
 
 
 def _all(subs: List[Condition]) -> Condition:
+    # Kleene: a false part decides, wherever it is, so an unresolved part
+    # only answers once every other part has been heard. With no unresolved
+    # part this is the plain short-circuit and, with attribution, unchanged.
     def condition(event: SensorEvent) -> Any:
         named: Optional[str] = None
+        unresolved: Optional[Unresolved] = None
         for sub in subs:
             hit = sub(event)
+            if isinstance(hit, Unresolved):
+                if unresolved is None:
+                    unresolved = hit
+                continue
             if not hit:
                 return False
             if named is None:
                 named = getattr(hit, "name", None)
+        if unresolved is not None:
+            return unresolved
         return Hit(named)
     return condition
 
 
 def _any(subs: List[Condition]) -> Condition:
+    # Kleene: a true part decides; only then does an unresolved part count.
     def condition(event: SensorEvent) -> Any:
+        unresolved: Optional[Unresolved] = None
         for sub in subs:
             hit = sub(event)
+            if isinstance(hit, Unresolved):
+                if unresolved is None:
+                    unresolved = hit
+                continue
             if hit:
                 return hit
-        return False
+        return unresolved if unresolved is not None else False
+    return condition
+
+
+def _not(sub: Condition) -> Condition:
+    def condition(event: SensorEvent) -> Any:
+        hit = sub(event)
+        if isinstance(hit, Unresolved):
+            return hit
+        return False if hit else Hit()
     return condition
 
 
@@ -1672,19 +1822,24 @@ def _a2a_value_matches(value: Any, pattern: str) -> bool:
     return False
 
 
+def _check_field(name: str, where: str) -> None:
+    if name not in EVENT_FIELDS:
+        close = difflib.get_close_matches(name, sorted(EVENT_FIELDS), n=1)
+        raise PolicyError("unknown event field {!r}{}; valid: {}".format(
+            name, " (did you mean {!r}?)".format(close[0]) if close else "",
+            ", ".join(sorted(EVENT_FIELDS))), where)
+
+
 def _test_condition(raw: Mapping[str, Any], where: str,
-                    actions: Optional[FrozenSet[str]]) -> Condition:
+                    actions: Optional[FrozenSet[str]], phase: str = "call") -> Condition:
     subject_key = "field" if "field" in raw else "arg"
     if "field" in raw and "arg" in raw:
         raise PolicyError("use 'field' or 'arg', not both", where)
     name = raw[subject_key]
     if not isinstance(name, str) or not name:
         raise PolicyError("{!r} must be a non-empty name".format(subject_key), where)
-    if subject_key == "field" and name not in EVENT_FIELDS:
-        close = difflib.get_close_matches(name, sorted(EVENT_FIELDS), n=1)
-        raise PolicyError("unknown event field {!r}{}; valid: {}".format(
-            name, " (did you mean {!r}?)".format(close[0]) if close else "",
-            ", ".join(sorted(EVENT_FIELDS))), where)
+    if subject_key == "field":
+        _check_field(name, where)
     if subject_key == "arg":
         _check_arg_name(name, where, actions)
     ops = [k for k in raw if k != subject_key]
@@ -1694,8 +1849,15 @@ def _test_condition(raw: Mapping[str, Any], where: str,
     if len(ops) != 1:
         raise PolicyError("a test takes exactly one operator, got {}".format(len(ops)), where)
     op = ops[0]
-    test = _operator(op, raw[op], where)
     attributed = name if subject_key == "arg" else None
+    if isinstance(raw[op], dict):
+        # A value written as an object is a reference (or a wrapped literal):
+        # a separate, three-valued path. A scalar or list value keeps the
+        # literal closure below, exactly as it always decided.
+        subject = (_field_operand(name) if subject_key == "field" else _arg_operand(name))
+        return _compared(subject, op, _reference(raw[op], "{}.{}".format(where, op),
+                                                 actions, phase, op), attributed)
+    test = _operator(op, raw[op], where)
 
     def condition(event: SensorEvent) -> Any:
         if subject_key == "field":
@@ -1771,6 +1933,306 @@ def _operator(op: str, operand: Any, where: str) -> Callable[[Any], bool]:
     raise PolicyError("unknown operator {!r}".format(op), where)
 
 
+# --- references, facts and three-valued comparison --------------------------------
+
+
+#: The forms a reference operand takes, each exactly one key.
+_REFERENCE_KEYS = ("arg", "field", "call", "literal")
+#: Operators whose value is written in the policy: never read from the event.
+_NO_REFERENCE = {"exists": "true or false", "glob": "a pattern", "matches": "a regex"}
+
+
+class _Operand:
+    """A compiled operand: ``resolve(event)`` gives its value, or
+    :class:`Unresolved` naming what was missing. ``label`` names it in a
+    reason; it never carries a value."""
+
+    __slots__ = ("label", "resolve")
+
+    def __init__(self, label: str, resolve: Callable[[SensorEvent], Any]) -> None:
+        self.label = label
+        self.resolve = resolve
+
+
+def _arg_operand(path: str) -> _Operand:
+    label = "argument {}".format(path)
+
+    def resolve(event: SensorEvent) -> Any:
+        args = event.args if isinstance(event.args, dict) else {}
+        value = _lookup(args, path)
+        return Unresolved(label + " is absent") if value is _MISSING else value
+
+    return _Operand(label, resolve)
+
+
+def _field_operand(name: str) -> _Operand:
+    label = "field {}".format(name)
+
+    def resolve(event: SensorEvent) -> Any:
+        # Every event field is None when not set: an unset principal must not
+        # equal an unknown owner.
+        value = getattr(event, name, None)
+        return Unresolved(label + " is not set") if value is None else value
+
+    return _Operand(label, resolve)
+
+
+def _call_operand(path: str) -> _Operand:
+    label = "call argument {}".format(path)
+
+    def resolve(event: SensorEvent) -> Any:
+        called = _facts.arguments_of(event)
+        if called is None:
+            return Unresolved("the arguments of the call this result answers are not known")
+        value = _lookup(called, path) if isinstance(called, dict) else _MISSING
+        return Unresolved(label + " is absent") if value is _MISSING else value
+
+    return _Operand(label, resolve)
+
+
+def _literal_operand(value: Any) -> _Operand:
+    frozen = copy.deepcopy(value)
+    if isinstance(frozen, (dict, list)):
+        # A fresh copy each time, so nothing a fact does to its operand can
+        # change the loaded rule.
+        return _Operand("the literal", lambda event: copy.deepcopy(frozen))
+    return _Operand("the literal", lambda event: frozen)
+
+
+def _reference(raw: Any, where: str, actions: Optional[FrozenSet[str]], phase: str,
+               op: Optional[str] = None) -> _Operand:
+    """Compile a reference operand, or raise naming the four forms."""
+    if op in _NO_REFERENCE:
+        raise PolicyError("{!r} takes {} written in the policy, not a reference".format(
+            op, _NO_REFERENCE[op]), where)
+    if not isinstance(raw, dict) or len(raw) != 1 or next(iter(raw)) not in _REFERENCE_KEYS:
+        keys = sorted(str(k) for k in raw) if isinstance(raw, dict) else []
+        close = (difflib.get_close_matches(keys[0], _REFERENCE_KEYS, n=1)
+                 if len(keys) == 1 else [])
+        raise PolicyError(
+            'a reference is exactly one of {{"arg": PATH}}, {{"field": NAME}}, '
+            '{{"call": PATH}} or {{"literal": VALUE}}; got {}{} (to compare with an '
+            'object as written, wrap it in {{"literal": ...}})'.format(
+                "keys " + ", ".join(repr(k) for k in keys) if keys else "an empty object",
+                " (did you mean {!r}?)".format(close[0]) if close else ""), where)
+    kind, value = next(iter(raw.items()))
+    if kind == "literal":
+        return _literal_operand(value)
+    if not isinstance(value, str) or not value:
+        raise PolicyError("a {!r} reference must be a non-empty name".format(kind), where)
+    if kind == "field":
+        _check_field(value, where)
+        return _field_operand(value)
+    if kind == "call":
+        if phase != "result":
+            raise PolicyError(
+                "a 'call' reference reads the call a result answers, so it needs "
+                "\"phase\": \"result\"; in a call-phase rule use {\"arg\": ...}", where)
+        # The tool schema names the call's arguments, which is what this reads.
+        _check_arg_name(value, where, actions)
+        # From now on the sites hold each call's arguments for its result.
+        _facts.hold_call_arguments()
+        return _call_operand(value)
+    _check_arg_name(value, where, actions)
+    return _arg_operand(value)
+
+
+def _of_operand(raw: Any, where: str, actions: Optional[FrozenSet[str]],
+                phase: str) -> _Operand:
+    """One operand a fact is asked about: a reference, or a JSON scalar."""
+    if isinstance(raw, dict):
+        return _reference(raw, where, actions, phase)
+    if isinstance(raw, (str, int, float, bool)) or raw is None:
+        return _literal_operand(raw)
+    raise PolicyError("a fact operand is a reference or a string, number, boolean or "
+                      "null; wrap a list in {\"literal\": [...]}", where)
+
+
+def _compared(subject: _Operand, op: str, other: _Operand,
+              attributed: Optional[str]) -> Condition:
+    """The three-valued test ``subject OP other``."""
+
+    def condition(event: SensorEvent) -> Any:
+        left = subject.resolve(event)
+        if isinstance(left, Unresolved):
+            return left
+        right = other.resolve(event)
+        if isinstance(right, Unresolved):
+            return right
+        verdict = _compare(op, left, right)
+        if verdict is None:
+            return Unresolved("{} and {} cannot be compared with {}".format(
+                subject.label, other.label, op))
+        return Hit(attributed) if verdict else False
+
+    return condition
+
+
+def _fact_condition(raw: Mapping[str, Any], where: str, actions: Optional[FrozenSet[str]],
+                    phase: str) -> Condition:
+    """``{"fact": NAME, "of": OPERANDS, OP: VALUE}``: ask, then test the answer.
+
+    The name is checked now; whether it is registered is asked at evaluate
+    time, so a fact registered after the load answers the same rule. The
+    answer is compared and dropped - no reason or receipt ever carries it.
+    """
+    name = raw.get("fact")
+    if not _facts.valid_name(name):
+        raise PolicyError("'fact' must name a fact: 1-128 characters of [A-Za-z0-9_.:/-]",
+                          where)
+    if "of" not in raw:
+        raise PolicyError("a fact condition needs 'of': the operand, or list of operands, "
+                          "to ask about ([] asks with none)", where)
+    ops = [k for k in raw if k not in ("fact", "of")]
+    bad = [k for k in ops if k not in OPERATORS]
+    if bad:
+        _check_keys({k: 1 for k in bad}, OPERATORS | {"fact", "of"}, where, "fact condition")
+    if len(ops) != 1:
+        raise PolicyError("a fact condition takes exactly one operator, got {}".format(
+            len(ops)), where)
+    op = ops[0]
+    parts = raw["of"] if isinstance(raw["of"], list) else [raw["of"]]
+    operands = [_of_operand(part, "{}.of[{}]".format(where, i), actions, phase)
+                for i, part in enumerate(parts)]
+    value = raw[op]
+    test: Optional[Callable[[Any], bool]] = None
+    if isinstance(value, dict):
+        other: Optional[_Operand] = _reference(value, "{}.{}".format(where, op), actions,
+                                               phase, op)
+    else:
+        # Checked as a plain condition's value is (``gt`` takes a number, ``in``
+        # a list), then compared as a literal is: an answer it cannot be
+        # compared with is unresolved, never false. Only a presence or pattern
+        # test keeps its two values.
+        check = _operator(op, value, where)
+        if op in _NO_REFERENCE:
+            test, other = check, None
+        else:
+            other = _literal_operand(value)
+    label = "fact {}".format(name)
+
+    def condition(event: SensorEvent) -> Any:
+        asked = []
+        for operand in operands:
+            found = operand.resolve(event)
+            if isinstance(found, Unresolved):
+                return found
+            asked.append(found)
+        # The other side first: no point asking a source when the answer
+        # could not be compared with anything.
+        right = other.resolve(event) if other is not None else None
+        if isinstance(right, Unresolved):
+            return right
+        answer = _facts.lookup(name, tuple(asked))
+        if not answer.resolved:
+            return Unresolved(answer.missing(name))
+        if test is not None:
+            return Hit() if test(answer.value) else False
+        verdict = _compare(op, answer.value, right)
+        if verdict is None:
+            return Unresolved("{} and {} cannot be compared with {}".format(
+                label, other.label if other is not None else "the value", op))
+        return Hit() if verdict else False
+
+    return condition
+
+
+def _is_nan(value: Any) -> bool:
+    return isinstance(value, float) and math.isnan(value)
+
+
+def _number(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float))
+
+
+def _json_equal(a: Any, b: Any) -> Optional[bool]:
+    """JSON equality: ``true`` is not ``1``, ``1`` is ``1.0``, containers
+    compare item by item. None when it cannot be told (a value whose own
+    ``==`` raises)."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    if _number(a) and _number(b):
+        return a == b
+    if isinstance(a, str) or isinstance(b, str):
+        return isinstance(a, str) and isinstance(b, str) and a == b
+    if a is None or b is None:
+        return a is None and b is None
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        if len(a) != len(b):
+            return False
+        for x, y in zip(a, b):
+            same = _json_equal(x, y)
+            if same is not True:
+                return same
+        return True
+    if isinstance(a, dict) and isinstance(b, dict):
+        if set(a) != set(b):
+            return False
+        for key in a:
+            same = _json_equal(a[key], b[key])
+            if same is not True:
+                return same
+        return True
+    if isinstance(a, (list, tuple, dict)) or isinstance(b, (list, tuple, dict)):
+        return False
+    try:
+        return bool(a == b)
+    except Exception:
+        return None
+
+
+def _member(value: Any, items: Any) -> Optional[bool]:
+    unknown = False
+    for item in items:
+        same = _json_equal(value, item)
+        if same is True:
+            return True
+        if same is None:
+            unknown = True
+    return None if unknown else False
+
+
+def _compare(op: str, left: Any, right: Any) -> Optional[bool]:
+    """``left OP right`` for a reference test: True, False, or None when the
+    pairing cannot be compared (never a ``TypeError``)."""
+    if _is_nan(left) or _is_nan(right):
+        return None
+    if op in ("eq", "ne"):
+        same = _json_equal(left, right)
+        if same is None:
+            return None
+        return same if op == "eq" else not same
+    if op in ("in", "not_in"):
+        if not isinstance(right, (list, tuple)):
+            return None
+        found = _member(left, right)
+        if found is None:
+            return None
+        return found if op == "in" else not found
+    if op in ("gt", "ge", "lt", "le"):
+        if not ((_number(left) and _number(right))
+                or (isinstance(left, str) and isinstance(right, str))):
+            return None
+        if op == "gt":
+            return left > right
+        if op == "ge":
+            return left >= right
+        if op == "lt":
+            return left < right
+        return left <= right
+    if op == "contains":
+        if isinstance(left, str) and isinstance(right, str):
+            return right in left
+        if isinstance(left, (list, tuple)):
+            return _member(right, left)
+        return None
+    if op in ("startswith", "endswith"):
+        if isinstance(left, str) and isinstance(right, str):
+            return left.startswith(right) if op == "startswith" else left.endswith(right)
+        return None
+    return None
+
+
 def _json_scalar(value: Any, op: str, where: str) -> None:
     if not isinstance(value, (str, int, float, bool)) and value is not None:
         raise PolicyError("{!r} takes a string, number, boolean or null".format(op), where)
@@ -1794,7 +2256,12 @@ def check_policy_file(path: str, *, overlays: Sequence[str] = (), trust: Any = N
     published to the process-wide policy layer, so checking a file leaves the
     running policy's classes as they were. Its tool contracts are validated
     and stay on the inspected engine, so the running policy's contracts are
-    untouched too."""
+    untouched too, and so are its ``"facts"`` tables.
+
+    ``facts_shadowed`` names the tables a callable registered in this process
+    (:func:`interlock.facts.register_fact`) answers instead. A fresh process
+    has registered none, so only a check run where the facts are registered
+    can see a clash."""
     engine = _load_policy_file(path, overlays=overlays, trust=trust, watch=None,
                                publish=False)
     return {
@@ -1804,4 +2271,5 @@ def check_policy_file(path: str, *, overlays: Sequence[str] = (), trust: Any = N
         "quarantined": engine.quarantined,
         "overlays": [{"path": p, "status": s} for p, s in engine.overlays],
         "epoch": engine.epoch,
+        "facts_shadowed": _facts.shadowed(engine.facts),
     }

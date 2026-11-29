@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json
 
+from interlock import facts, register_fact
 from interlock.cli import main
 from interlock.policy.lint import (
     CONTRADICTS,
+    FACT_SHADOWED,
     SHADOWED,
     UNSATISFIABLE,
     lint_document,
@@ -187,3 +189,45 @@ def test_a_class_condition_is_an_opaque_leaf(tmp_path, capsys):
     assert lint_document(doc) == []
     assert main(["policy", "lint", str(_write(tmp_path, doc))]) == 0
     assert "no structural findings" in capsys.readouterr().out
+
+
+# --- references and facts -----------------------------------------------------
+
+
+def test_references_and_fact_conditions_are_opaque_leaves(tmp_path, capsys):
+    # A reference operand and a fact lookup are decided at run time; lint
+    # neither crashes on them nor reads them as an action constraint.
+    doc = _doc(
+        {"id": "refund-cap", "verdict": "block", "on": "issue_refund",
+         "when": {"arg": "amount", "gt": {"arg": "order_total"}}},
+        {"id": "own-orders", "verdict": "block", "on": "issue_refund",
+         "when": {"not": {"fact": "order_owner", "of": {"arg": "order_id"},
+                          "eq": {"field": "principal"}}}},
+        {"id": "refund-matches", "verdict": "block", "phase": "result",
+         "when": {"all": [{"action": "issue_refund"},
+                          {"arg": "refunded", "ne": {"call": "amount"}}]}},
+        {"id": "literal", "verdict": "block",
+         "when": {"any": [{"arg": "cfg", "eq": {"literal": {"action": "deploy"}}},
+                          {"arg": "region", "in": [{"arg": "x"}]}]}},
+    )
+    doc["facts"] = {"order_owner": {"table": {"ORD-1": "acme/agent1"}}}
+    assert lint_document(doc) == []
+    assert main(["policy", "lint", str(_write(tmp_path, doc))]) == 0
+    assert "no structural findings" in capsys.readouterr().out
+
+
+def test_a_table_a_registered_fact_answers_instead_is_reported(tmp_path):
+    saved = facts._snapshot()
+    try:
+        doc = _doc({"id": "own-orders", "verdict": "block",
+                    "when": {"fact": "order_owner", "of": {"arg": "order_id"},
+                             "ne": {"field": "principal"}}})
+        doc["facts"] = {"order_owner": {"table": {"ORD-1": "acme/agent1"}},
+                        "order_total": {"table": {}}}
+        register_fact("order_owner", lambda order_id: None)
+        findings = lint_document(doc, path="p.json")
+        assert _codes(findings) == [FACT_SHADOWED]
+        assert findings[0].rule == "facts.order_owner" and findings[0].path == "p.json"
+        assert main(["policy", "lint", str(_write(tmp_path, doc))]) == 1
+    finally:
+        facts._restore(saved)

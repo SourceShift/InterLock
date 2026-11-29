@@ -201,10 +201,11 @@ those cases); `64` the command line was wrong.
 | `{"intent": "selector"}` | a string argument is a shell command that does this (add `"arg": "command"` to look at one argument only) |
 | `{"a2a": "selector"}` | an agent-to-agent call's peer or card matches; `"peer"` / `"peer:<glob>"` reads the `"peer"` argument, `"card"` / `"card.<field>[:<glob>]"` reads the `"card"` argument (add `"arg": "peer"` to read the peer from one argument) |
 | `{"flow": {"source": s, "sink": t}}` | an argument at `t` carries a value that entered from `s`; labels are `tool:<action>` and `principal:<id>`, and both sides accept globs |
+| `{"fact": "name", "of": operand, OP: value}` | a [fact](#business-invariants) about the operand (or a list of operands) passes the test; `"exists": true` asks whether it has an answer |
 
 | Operator | Test |
 |---|---|
-| `eq`, `ne` | equal / not equal (a missing argument is `ne` anything) |
+| `eq`, `ne` | equal / not equal (with a literal value, a missing argument is `ne` anything) |
 | `in`, `not_in` | in / not in a list |
 | `gt`, `ge`, `lt`, `le` | numeric comparison (strings and booleans never match) |
 | `contains` | substring of a string, or member of a list |
@@ -212,6 +213,10 @@ those cases); `64` the command line was wrong.
 | `glob` | shell-style pattern, whole string |
 | `matches` | regular expression (at most 512 characters; scans the first 64 KiB) |
 | `exists` | `true`: the argument is present and not null |
+
+A value may also be a [reference](#business-invariants) to another argument,
+an event field or, in a result rule, the call's own arguments:
+`{"arg": "amount", "gt": {"arg": "order_total"}}`.
 
 Shell-intent selectors are listed in [parsed shell commands](detectors.md#parsed-shell-commands):
 `git.push.force`, `pkg.publish`, `net.fetch_exec`, `fs.delete.recursive:critical`
@@ -424,6 +429,146 @@ without it.
 From code, `interlock.register_contract(...)` puts the same contract in force
 for the running process, and the `tool_contract_guard` rule enforces it; see
 the [Python API](../reference/python-api.md#tool-contracts).
+
+## Business invariants
+
+The guardrails a customer-facing team asks for first are business invariants:
+an agent may refund at most what the order cost, may only touch its own
+customer's orders, and the refund the tool reports must be the refund that was
+asked for. Each one compares a value with *another* value, so a condition can
+name more than a literal:
+
+```json
+{
+  "version": 1,
+  "rules": [
+    {"id": "refund-cap", "verdict": "block", "on": "issue_refund",
+     "reason": "refund is more than the order cost",
+     "when": {"arg": "amount", "gt": {"arg": "order_total"}}},
+    {"id": "own-orders", "verdict": "block", "on": "issue_refund",
+     "reason": "not this agent's order",
+     "when": {"not": {"fact": "order_owner", "of": {"arg": "order_id"},
+                      "eq": {"field": "principal"}}}},
+    {"id": "refund-matches", "verdict": "block", "on": "issue_refund",
+     "phase": "result", "reason": "the tool refunded a different amount",
+     "when": {"arg": "refunded", "ne": {"call": "amount"}}}
+  ],
+  "facts": {"order_owner": {"table": {"ORD-1": "acme/agent1"}}}
+}
+```
+
+**References.** Wherever an operator takes a value, the value may be one of
+four objects, each with exactly one key:
+
+| Reference | Value |
+|---|---|
+| `{"arg": "path"}` | another argument of the same event, by the same dotted path as an `arg` condition, and checked against a known tool schema at load the same way |
+| `{"field": "principal"}` | an event field, one of those a `field` condition reads |
+| `{"call": "path"}` | in a `"phase": "result"` rule only: an argument of the call this result answers. In a call-phase rule it fails the load |
+| `{"literal": value}` | the value itself, for a literal object that looks like a reference: `{"literal": {"arg": "x"}}` is that object |
+
+Any other object as a value fails the load: it is almost certainly a typo.
+`gt`, `ge`, `lt` and `le` compare a number with a number or a string with a
+string. `eq` and `ne` compare JSON values, so `true` is not `1`. `in` and
+`not_in` need the reference to name a list. `contains`, `startswith` and
+`endswith` need strings, and `contains` also reads a list. `exists`, `glob`
+and `matches` take no reference: a pattern is written in the policy, never
+read from what the model sent.
+
+**Fact lookups.** `{"fact": "order_owner", "of": {"arg": "order_id"}, OP:
+value}` asks the fact about its operands and applies `OP` to the answer. The
+value may itself be a reference. Either way the answer is compared as a
+reference is, so `"lt": 100` against an answer of `"50"`, `true` or no answer
+is unresolved, not false, and `"eq": 1` does not match `true`. Only `exists`,
+`glob` and `matches` answer plainly true or false. `"of"` is one operand or a
+list of them, and each is a reference or a JSON scalar; `[]` asks with none.
+`{"fact": ..., "of": ..., "exists": true}` asks whether there is an answer at
+all.
+
+An answer comes from a callable registered in code, called as
+`fn(*operands)`:
+
+```python
+from interlock import register_fact
+
+register_fact("order_owner", orders.owner_of, timeout_s=0.5)
+```
+
+or, when no callable is registered under the name, from a table the policy
+declares under `"facts"`, looked up by its one string operand. A callable
+registered under the same name wins over a table. `interlock policy check
+--json` lists the tables a callable answers instead as `facts_shadowed`, and
+`interlock policy lint` reports each one as `fact-shadowed`. Both see only the
+callables registered in their own process, which for the command line is none,
+so a clash shows when the check runs where the facts are registered: in a test,
+or in the application itself. A callable that returns `None`, or a table with
+no row for the operand, has no answer. That is a result: it equals nothing but
+`null`, so in the rule above an order nobody owns is blocked.
+
+A lookup runs on a daemon worker thread, and the rule stops waiting after
+`timeout_s` (one second by default). The thread is **abandoned, not killed**:
+Python cannot stop a thread, so a lookup that hangs keeps its thread, and
+whatever it holds, until it returns on its own. Once 16 lookups of one fact are
+still running after their timeout, the next lookup of it times out at once
+instead of starting another thread, even when the fact has been registered
+again since. Each fact is asked once per set of
+operands per event, so two rules on one fact never wait twice. The rule waits on
+the thread that is evaluating the call, so under the async `@guard` or
+`guard_mcp_session` wrappers a slow lookup holds the event loop for up to
+`timeout_s`: keep fact sources fast (a local table or cache), and the timeout
+short. An answer is compared and dropped: it never reaches a receipt, a reason
+or a log line.
+
+The tables belong to the engine built from the document, like its
+[contracts](#tool-contracts). They are in force only while that engine
+evaluates, and no load publishes them, so `load_policy` in a linter or a
+preview never answers a fact for another engine. A file it `"extends"` may
+declare tables too, but two documents may not declare different tables for one
+name. An overlay may not declare any, and a signed artifact refuses a document
+that does. The policy epoch hashes the tables but not a callable's answers, so
+an approval does not re-check a fact.
+
+**Three values: unresolved escalates.** A condition is true, false or
+*unresolved*. A test with a reference or a fact is unresolved when:
+
+- an argument it names is absent, or an event field it names is not set;
+- the two sides cannot be compared, such as a number against a string under `gt`;
+- the fact raised, timed out or is not registered, or a table was asked with
+  anything but one string;
+- in a result rule, the call this result answers is not known.
+
+`all`, `any` and `not` follow Kleene logic. `all` is false if any part is
+false, else unresolved if any part is. `any` is true if any part is true, else
+unresolved if any part is. `not` of unresolved is unresolved. A rule whose
+`when` is unresolved fires as **escalate**, whatever its own verdict, with the
+reason `could not evaluate <rule id>: <what was missing>`, for example
+`could not evaluate refund-cap: argument order_total is absent` or `could not
+evaluate own-orders: fact order_owner timed out`. The reason names arguments
+and facts, never a value. A test with neither a reference nor a fact is never
+unresolved, so every existing policy decides exactly as before.
+
+Because a false part of an `all` decides, a rule can say what it needs before
+it compares: `{"all": [{"arg": "order_total", "exists": true}, {"arg":
+"amount", "gt": {"arg": "order_total"}}]}` stays quiet for a call without an
+order total instead of escalating it.
+
+**Results read their call.** A result rule's `{"call": "amount"}` reads the
+argument the tool was called with. In process (`@guard`, `guard_mcp_session`,
+`enforce_tool_call` with a `call_id`, the framework adapters) the arguments
+are held, under the span and the `call_id`, from the moment the call is
+permitted until its result is decided. They are the arguments the tool
+received, after any rewrite and before a credential placeholder is resolved.
+Nothing is held until a rule with a `call` reference is loaded in the
+process, so a policy that never reads its call costs nothing per call, and a
+call made before such a rule was loaded has no memory. The memory holds at
+most 512 calls, the oldest evicted first. A decided or
+withheld result releases its call's entry, and so does a tool that raises
+under `@guard` or `guard_mcp_session`; anything else ages out of the bound. In a hook host the
+`PostToolUse` payload repeats the input, and that `tool_input` is read
+instead. With no call memory (no `call_id`, a remote engine, an evicted call)
+a `call` reference is unresolved, and the rule escalates. A hook host judges
+a failed call's error as a result too, `{"error": text}`, so a result rule
+that reads a field of the result should check it `exists` first.
 
 ## Provenance: source to sink
 
@@ -862,6 +1007,9 @@ whoever controls the repository, which may be the agent itself. So:
   silence an `unclassified-escalate` rule, and an overlay may only tighten.
   Map tools in the base policy. An overlay may still add a rule that uses a
   `class` condition.
+- **It can't answer a fact.** An overlay with a `"facts"` table is ignored
+  whole: a table answer decides whether a rule fires, so it could turn a block
+  into an allow. An overlay may still add a rule with a `fact` condition.
 - **Its `tools` entries are local.** An overlay may declare a new action so its
   own rules' argument names type-check, but it may not redefine an action the
   base declares with a different argument list, and no schema it registers
@@ -899,9 +1047,11 @@ Rust port and are native when used without parameters:
 `ansi_escape_output_guard`, `crlf_header_injection_guard`,
 `download_extension_guard`, and `code_eval_exec_guard`. Any other detector, a
 detector with `with` parameters, a `modify`/`set` rule, an `on`/`when` form
-outside the plain condition language, an overlay, a `disable` list, a shadow
-rule, or a mesh ceiling makes the planner decline the whole policy, so the two
-engines can never disagree about which rule applies. A failure during native
+outside the plain condition language, a [reference or a `fact`
+condition](#business-invariants), a `"facts"` table, an overlay, a `disable`
+list, a shadow rule, or a mesh ceiling makes the planner decline the whole
+policy, so the two engines can never disagree about which rule applies. One
+rule that compares two arguments therefore keeps the whole policy on Python. A failure during native
 evaluation also falls back to the Python engine for that event. Policies below
 eight rules (override with `INTERLOCK_NATIVE_MIN_RULES`) stay on the Python
 engine because crossing the JSON boundary would cost more than the evaluation it
@@ -926,4 +1076,7 @@ Policy files are data, and the evaluator treats them as untrusted:
 - Detectors are looked up in the detector package by name. Nothing else can be
   imported.
 - An exception while evaluating a rule blocks the call; it never allows it.
+- A comparison that cannot be made, or a fact that cannot be asked, escalates
+  the call; it never allows it. A fact is a name the operator registered in
+  code: nothing in a policy file names Python code.
 - One compiled policy is safe to evaluate from many threads.

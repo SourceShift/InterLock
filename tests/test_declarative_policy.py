@@ -14,6 +14,8 @@ from interlock import (
     Verdict,
     contracts,
     deny_when,
+    facts,
+    register_fact,
     vocabulary,
 )
 from interlock.policy.declarative import (
@@ -48,6 +50,16 @@ def _isolate_contracts():
         yield
     finally:
         contracts._restore(saved)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_facts():
+    # A registered fact is process-wide (a policy's tables never are).
+    saved = facts._snapshot()
+    try:
+        yield
+    finally:
+        facts._restore(saved)
 
 
 def ev(action="run", phase="call", **args):
@@ -861,3 +873,62 @@ def test_two_documents_may_declare_the_same_contract(tmp_path):
                                  "rules": []}))
     engine = load_policy_file(str(child))
     assert set(engine.contracts) == {"issue_refund"}
+
+
+# --- references, facts and three values (O3) ------------------------------------
+
+
+def test_a_reference_operand_compares_two_arguments():
+    engine = load_policy({"rules": [rule(id="cap", when={"arg": "amount",
+                                                         "gt": {"arg": "limit"}})]})
+    assert verdict(engine, ev(amount=5, limit=3)) == Verdict.BLOCK
+    assert verdict(engine, ev(amount=2, limit=3)) == Verdict.ALLOW
+    unresolved = engine.evaluate(ev(amount=5))
+    assert unresolved.verdict == Verdict.ESCALATE
+    assert unresolved.reason == "could not evaluate cap: argument limit is absent"
+
+
+def test_an_unresolved_rule_escalates_whatever_its_verdict():
+    for kind in ("block", "escalate"):
+        engine = load_policy({"rules": [rule(id="k", verdict=kind,
+                                             when={"arg": "a", "eq": {"arg": "b"}})]})
+        assert verdict(engine, ev(a=1)) == Verdict.ESCALATE
+    # And an earlier block still wins over a later unresolved rule.
+    engine = load_policy({"rules": [rule(id="first", when={"action": "run"}),
+                                    rule(id="k", when={"arg": "a", "eq": {"arg": "b"}})]})
+    assert engine.evaluate(ev(a=1)).policy_id == "first"
+
+
+def test_a_call_reference_needs_a_result_rule():
+    engine = load_policy({"rules": [
+        rule(id="call-phase", when={"arg": "refunded", "ne": {"call": "amount"}}),
+        rule(id="result-phase", phase="result", when={"arg": "refunded", "ne": {"call": "amount"}}),
+    ]})
+    assert engine.policy_ids == ["result-phase"]
+    assert "needs \"phase\": \"result\"" in engine.quarantined[0]
+
+
+def test_a_fact_condition_asks_at_evaluate_time():
+    engine = load_policy({"rules": [rule(id="hold", when={
+        "fact": "on_hold", "of": {"arg": "customer"}, "eq": True})]})
+    assert verdict(engine, ev(customer="c1")) == Verdict.ESCALATE  # not registered yet
+    register_fact("on_hold", lambda customer: customer == "c1")
+    assert verdict(engine, ev(customer="c1")) == Verdict.BLOCK
+    assert verdict(engine, ev(customer="c2")) == Verdict.ALLOW
+
+
+def test_facts_tables_stay_on_their_engine(tmp_path):
+    path = tmp_path / "policy.json"
+    path.write_text(json.dumps({
+        "rules": [rule(id="hold", when={"fact": "on_hold", "of": {"arg": "customer"},
+                                        "eq": True})],
+        "facts": {"on_hold": {"table": {"c1": True}}}}))
+    report = check_policy_file(str(path))
+    assert report["rules"] == ["hold"] and report["facts_shadowed"] == []
+    engine = load_policy_file(str(path))
+    assert dict(engine.facts["on_hold"]) == {"c1": True}
+    assert verdict(engine, ev(customer="c1")) == Verdict.BLOCK
+    assert facts.lookup("on_hold", ("c1",)).status == facts.UNREGISTERED
+    other = load_policy({"rules": [rule(id="hold", when={"fact": "on_hold",
+                                                         "of": {"arg": "customer"}, "eq": True})]})
+    assert verdict(other, ev(customer="c1")) == Verdict.ESCALATE

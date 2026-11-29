@@ -18,6 +18,7 @@ import shlex
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
+from .. import facts as _facts
 from .._runtime import get_engine
 from ..context import current_parent_principal, current_principal, current_span
 from ..credentials import get_store, substitute_call
@@ -26,7 +27,7 @@ from ..event import SensorEvent, new_call_id, strip_trust_labels
 from ..flow import get_tracker
 from ..receipt import emit_receipt
 from ._settle import record_failure, settle
-from .mcp import _enforce_result
+from .mcp import _call_memory, _enforce_result, _rewritten
 
 _log = logging.getLogger("interlock")
 
@@ -333,6 +334,14 @@ def _enforce(
     # The call is permitted: its result inherits what its arguments carried
     # (see :meth:`interlock.flow.FlowTracker.remember_call`).
     get_tracker().remember_call(event.call_id, event.origins, span_id=event.span_id)
+    # And what it was called with, rewrite applied, for a result rule that
+    # reads its call (before any placeholder becomes a secret).
+    if _facts.call_arguments_held():
+        _call_memory.remember(
+            event.call_id,
+            _rewritten(event.args,
+                       outcome.modified_args if outcome.verdict == Verdict.MODIFY else None),
+            span_id=event.span_id)
     if get_store() is not None:
         # Placeholders become secrets only now, after the decision is final.
         packed = substitute_call(event, [list(args), dict(kwargs)], enforcement=enforcement)
@@ -412,7 +421,11 @@ def guard(
             try:
                 result = func(*args, **kwargs)
             except Exception as exc:
+                _call_memory.take(event.call_id, span_id=event.span_id)
                 record_failure(event, exc, engine=engine)
+                raise
+            except BaseException:
+                _call_memory.take(event.call_id, span_id=event.span_id)
                 raise
             return _enforce_result(
                 event.action, result, None, enforcement, principal, policy_id,
@@ -427,7 +440,11 @@ def guard(
             try:
                 result = await func(*args, **kwargs)
             except Exception as exc:
+                _call_memory.take(event.call_id, span_id=event.span_id)
                 record_failure(event, exc, engine=engine)
+                raise
+            except BaseException:  # cancelled: nothing will answer this call
+                _call_memory.take(event.call_id, span_id=event.span_id)
                 raise
             return _enforce_result(
                 event.action, result, None, enforcement, principal, policy_id,

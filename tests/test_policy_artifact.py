@@ -16,11 +16,13 @@ import sys
 
 import pytest
 
+from interlock import SensorEvent, Verdict
 from interlock.policy.artifact import (
     ACTIVE_POINTER,
     ARTIFACT_FORMAT,
     ArtifactError,
     FAILURE_POLICY_DEFAULTS,
+    build_documents_engine,
     canonical_bytes,
     canonical_json,
     compute_epoch,
@@ -213,6 +215,37 @@ def test_a_document_vocabulary_refuses_the_load():
         load_artifact(_raw(seal_artifact(_body(documents=mapped))))
     assert exc.value.code == "invalid_documents"
     assert "'vocabulary'" in str(exc.value)
+
+
+def test_a_document_facts_table_refuses_the_load():
+    # Only a document's rules reach the artifact's engine: a "facts" table
+    # would be dropped in signing, and every rule asking that fact would
+    # escalate as unregistered where the same document answers it. Refuse.
+    tabled = [{"version": 1,
+               "facts": {"order_owner": {"table": {"ORD-1": "acme/agent1"}}},
+               "rules": [{"id": "own-orders", "verdict": "block", "reason": "not yours",
+                          "when": {"not": {"fact": "order_owner", "of": {"arg": "order_id"},
+                                           "eq": {"field": "principal"}}}}]}]
+    with pytest.raises(ArtifactError) as exc:
+        load_artifact(_raw(seal_artifact(_body(documents=tabled))))
+    assert exc.value.code == "invalid_documents"
+    assert "'facts'" in str(exc.value)
+    with pytest.raises(ArtifactError) as exc:
+        build_documents_engine(tabled)
+    assert exc.value.code == "invalid_documents"
+
+
+def test_a_rule_with_references_is_carried_and_decided_in_python():
+    # The rules themselves are data the artifact carries; the native fast
+    # path declines them, so the Python engine decides.
+    documents = [{"version": 1, "rules": [
+        {"id": "refund-cap", "verdict": "block", "reason": "more than paid",
+         "when": {"arg": "amount", "gt": {"arg": "order_total"}}}]}]
+    engine = build_documents_engine(documents)
+    event = SensorEvent(action="issue_refund", args={"amount": 600, "order_total": 500})
+    assert engine.evaluate(event).verdict == Verdict.BLOCK
+    absent = SensorEvent(action="issue_refund", args={"amount": 600})
+    assert engine.evaluate(absent).verdict == Verdict.ESCALATE
 
 
 def test_a_document_tool_contract_refuses_the_load():

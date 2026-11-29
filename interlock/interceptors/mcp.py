@@ -23,11 +23,14 @@ import asyncio
 import functools
 import secrets
 import logging
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import replace
-from typing import Any, Callable, Dict, Mapping, Optional
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 from .. import contracts as _contracts
+from .. import facts as _facts
 from .. import vocabulary as _vocabulary
 from .._runtime import get_engine
 from ..context import current_parent_principal, current_principal, current_span
@@ -41,6 +44,8 @@ from ..event import (
     strip_trust_labels,
 )
 from ..flow import (
+    MAX_PENDING_CALLS,
+    _scope_key,
     get_tracker,
     normalise_origins,
     origin_for_principal,
@@ -51,6 +56,88 @@ from ..taint import tainted_labels
 from ._settle import record_failure, settle
 
 _log = logging.getLogger("interlock")
+
+#: How many containers (dicts, lists, tuples) of one call's arguments, and how
+#: deep, are copied when they are remembered; past either, the rest is held
+#: as it is, so an enormous argument cannot make a call expensive.
+_COPY_NODES = 4096
+_COPY_DEPTH = 32
+
+
+def _held(value: Any, budget: list, depth: int = 0) -> Any:
+    """A copy of ``value``'s JSON containers, so a tool that edits its input in
+    place cannot change what its result is compared with. Leaves - and any
+    object that is not a dict, list or tuple - are held as they are."""
+    if budget[0] <= 0 or depth >= _COPY_DEPTH:
+        return value
+    if isinstance(value, dict):
+        budget[0] -= 1
+        return {key: _held(item, budget, depth + 1) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        budget[0] -= 1
+        items = [_held(item, budget, depth + 1) for item in value]
+        return items if isinstance(value, list) else tuple(items)
+    return value
+
+
+class _CallMemory:
+    """The arguments of permitted calls, held until each one's result is decided.
+
+    The sibling of :meth:`interlock.flow.FlowTracker.remember_call`, with its
+    bounds: keyed by span and ``call_id``, at most
+    :data:`~interlock.flow.MAX_PENDING_CALLS` calls, the oldest evicted first,
+    and an entry released when the result is decided, when the tool raises or
+    when the result is withheld. A call with no ``call_id`` is not held, so
+    its result's ``{"call": ...}`` reference is unresolved and escalates.
+    The sites hold nothing until a rule that reads its call is compiled (see
+    :func:`interlock.facts.call_arguments_held`).
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._calls: "OrderedDict[Tuple[str, str], Dict[str, Any]]" = OrderedDict()
+
+    def remember(self, call_id: Any, arguments: Any, *, span_id: Optional[str] = None) -> None:
+        if not isinstance(call_id, str) or not call_id or not isinstance(arguments, dict):
+            return
+        held = _held(arguments, [_COPY_NODES])
+        key = (_scope_key(span_id), call_id)
+        with self._lock:
+            self._calls[key] = held
+            self._calls.move_to_end(key)
+            while len(self._calls) > MAX_PENDING_CALLS:
+                self._calls.popitem(last=False)
+
+    def take(self, call_id: Any, *, span_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        if not isinstance(call_id, str) or not call_id:
+            return None
+        with self._lock:
+            return self._calls.pop((_scope_key(span_id), call_id), None)
+
+    def __len__(self) -> int:
+        return len(self._calls)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._calls.clear()
+
+
+#: The process's call memory, shared by every interception site.
+_call_memory = _CallMemory()
+
+
+def _rewritten(arguments: Mapping[str, Any], modified: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """``arguments`` with a MODIFY rewrite applied, as the tool receives them."""
+    out = dict(arguments)
+    if modified:
+        rewrite = dict(modified)
+        dropped = rewrite.pop(_contracts.DROP_ARGS, None)
+        out.update(rewrite)
+        if isinstance(dropped, (list, tuple)):
+            for name in dropped:
+                if isinstance(name, str):
+                    out.pop(name, None)
+    return out
 
 
 def enforce_tool_call(
@@ -123,17 +210,15 @@ def enforce_tool_call(
     # ones.
     outcome = settle(event, decision, engine=active, enforcement=enforcement,
                      elapsed_us=elapsed_us, site="mcp ")
-    if outcome.verdict == Verdict.MODIFY and outcome.modified_args:
-        rewrite = dict(outcome.modified_args)
-        dropped = rewrite.pop(_contracts.DROP_ARGS, None)
-        args.update(rewrite)
-        if isinstance(dropped, (list, tuple)):
-            for name in dropped:
-                if isinstance(name, str):
-                    args.pop(name, None)
+    if outcome.verdict == Verdict.MODIFY:
+        args = _rewritten(args, outcome.modified_args)
     # The call is permitted: what its arguments carried, its result inherits.
     # A refused call raised above, so it never holds a slot.
     get_tracker().remember_call(call_id, event.origins, span_id=span_id)
+    # And what it was called with, for a result rule that reads its call:
+    # the arguments the tool receives, before any placeholder is resolved.
+    if _facts.call_arguments_held():
+        _call_memory.remember(call_id, args, span_id=span_id)
     # Placeholders become secrets only now, after the decision is final.
     return substitute_call(event, args, enforcement=enforcement)
 
@@ -191,6 +276,7 @@ def _enforce_result(
     # Released before the decision, so a withheld result frees its call's slot
     # too; the labels are only applied below, to a delivered result.
     inherited = get_tracker().take_call(call_id, span_id=span_id)
+    called = _call_memory.take(call_id, span_id=span_id)
     payload = strip_trust_labels(result_payload(result))
     event = SensorEvent(
         action=action,
@@ -212,7 +298,9 @@ def _enforce_result(
     started = time.perf_counter()
     # An output contract describes the value the tool returned, which the
     # payload shape cannot always show (a list of strings is joined into one).
-    with _contracts.site(event.args, result=result):
+    # A result rule's ``{"call": ...}`` reads the arguments this call was made
+    # with; with none remembered it is unresolved, and escalates.
+    with _contracts.site(event.args, result=result), _facts.call_arguments(call_id, called):
         decision = active.evaluate(event)
     elapsed_us = int((time.perf_counter() - started) * 1_000_000)
     if default_policy_id and decision.verdict != Verdict.ALLOW and not decision.policy_id:
@@ -383,6 +471,7 @@ def guard_mcp_session(
             # The result is withheld: free the call's provenance slot, as the
             # result path does for a result it refuses.
             get_tracker().take_call(call_id, span_id=current_span())
+            _call_memory.take(call_id, span_id=current_span())
             raise
         return enforce_tool_result(
             name, out, engine=engine,
@@ -392,6 +481,8 @@ def guard_mcp_session(
 
     def failed(name: str, arguments: Optional[Dict[str, Any]], call_id: str,
                exc: BaseException) -> None:
+        # No result will be decided for this call: release its arguments.
+        _call_memory.take(call_id, span_id=current_span())
         record_failure(
             SensorEvent(action=name, args=strip_trust_labels(arguments),
                         principal=principal or current_principal(),
@@ -409,6 +500,9 @@ def guard_mcp_session(
         except Exception as exc:
             failed(name, arguments, call_id, exc)
             raise
+        except BaseException:  # cancelled: nothing will answer this call
+            _call_memory.take(call_id, span_id=current_span())
+            raise
         return returned(name, out, call_id)
 
     @functools.wraps(delegate)
@@ -420,6 +514,9 @@ def guard_mcp_session(
             out = delegate(name, safe, *rest, **kw)
         except Exception as exc:
             failed(name, arguments, call_id, exc)
+            raise
+        except BaseException:
+            _call_memory.take(call_id, span_id=current_span())
             raise
         return returned(name, out, call_id)
 
