@@ -223,8 +223,10 @@ def test_a_command_line_interlock_rejects_denies_in_the_agents_shape(agent, home
 
 
 GUARD_EVENTS = {
-    "claude-code": ["PreToolUse", "PostToolUse", "SessionStart", None],
-    "codex": ["PreToolUse", "PermissionRequest", "PostToolUse", "Stop", None],
+    "claude-code": ["PreToolUse", "PostToolUse", "SessionStart", "UserPromptSubmit", "Stop",
+                    "SubagentStop", None],
+    "codex": ["PreToolUse", "PermissionRequest", "PostToolUse", "UserPromptSubmit", "Stop",
+              None],
     "cursor": ["beforeShellExecution", None],
 }
 
@@ -234,6 +236,8 @@ def skeleton(stdout, stderr, code):
     def blank(value):
         if isinstance(value, dict):
             return {key: blank(item) for key, item in value.items()}
+        if not isinstance(value, str):  # suppressOriginalPrompt: true
+            return value
         return "<text>" if "interlock could not" in value or "NOT enforcing" in value else value
     return (blank(json.loads(stdout)) if stdout else None), bool(stderr.strip()), code
 
@@ -252,6 +256,25 @@ def test_guard_answers_as_the_adapters_render_error_does(agent, event, fail_open
     command = hook_command(agent, flags()) + (" --on-error allow" if fail_open else "")
     assert skeleton(*decide(command, payload, project, home)) == \
         skeleton(*adapter.render_error(call, "x", fail_open=fail_open))
+
+
+@pytest.mark.parametrize("agent", ["claude-code", "codex"])
+def test_startup_failure_refuses_a_prompt_and_never_a_stop(agent, unstartable, home, project):
+    command = hook_command(agent, flags())
+    prompt = {"hook_event_name": "UserPromptSubmit", "prompt": "hi", "session_id": "s",
+              "cwd": str(project)}
+    stdout, stderr, code = decide(command, prompt, project, home)
+    body = json.loads(stdout)
+    assert code == 0 and "Traceback" not in stderr and body["decision"] == "block"
+    assert body["reason"].startswith("interlock could not start (")
+    assert ("hookSpecificOutput" in body) == (agent == "claude-code")
+    if agent == "claude-code":
+        assert body["hookSpecificOutput"] == {"hookEventName": "UserPromptSubmit",
+                                              "suppressOriginalPrompt": True}
+    for event in (["Stop", "SubagentStop"] if agent == "claude-code" else ["Stop"]):
+        stdout, _, code = decide(command, dict(prompt, hook_event_name=event), project, home)
+        assert code == 0 and set(json.loads(stdout)) == {"systemMessage"}
+        assert "NOT enforcing" in json.loads(stdout)["systemMessage"]
 
 
 # --- invariant 3: installing stays clean ---------------------------------------------

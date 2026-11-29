@@ -1,4 +1,5 @@
-"""OpenAI Codex CLI: PreToolUse, PermissionRequest, PostToolUse, SessionStart, Stop.
+"""OpenAI Codex CLI: PreToolUse, PermissionRequest, PostToolUse, SessionStart,
+UserPromptSubmit and Stop.
 
 Codex's hook protocol is narrower than Claude Code's (verified by agentjail
 against Codex CLI 0.145-0.153):
@@ -14,6 +15,16 @@ against Codex CLI 0.145-0.153):
 - **PostToolUse** cannot withhold output, so result findings are recorded as
   observed and surfaced as a ``systemMessage``.
 - ``apply_patch`` is split into one event per ``*** ... File:`` target.
+- **UserPromptSubmit** refuses a prompt carrying a credential with
+  ``decision: "block"`` and the reason (JSON on exit 0; Codex has no
+  ``suppressOriginalPrompt``), or warns with a ``systemMessage``.
+- **Stop** keeps the agent working with ``decision: "block"``, the reason
+  being its instruction, while an obligation is open or its edits are
+  unverified. With ``--stop-check off`` it is the lifecycle message it was
+  before the check existed.
+
+The prompt and stop shapes follow the Codex hooks page (checked 2026-11-29)
+and have not been exercised against a live Codex here.
 
 Codex needs ``[features] hooks = true`` in ``~/.codex/config.toml`` and asks you
 to trust new hooks (``/hooks``, then ``t``) - ``interlock install-hook`` sets the
@@ -50,6 +61,7 @@ EVENTS: Dict[str, Optional[str]] = {
     "PreToolUse": TOOL_MATCHER,
     "PermissionRequest": TOOL_MATCHER,
     "PostToolUse": TOOL_MATCHER,
+    "UserPromptSubmit": "",
     "Stop": "",
 }
 
@@ -91,8 +103,15 @@ class CodexAdapter(Adapter):
             else:
                 call.kind = "post"
                 call.result = response
-        elif event in ("SessionStart", "Stop"):
+        elif event == "SessionStart":
             call.kind = "lifecycle"
+        elif event == "UserPromptSubmit":
+            call.kind = "prompt"
+            prompt = payload.get("prompt")
+            call.prompt = prompt if isinstance(prompt, str) else ""
+        elif event == "Stop":
+            call.kind = "stop"
+            call.stop_hook_active = payload.get("stop_hook_active") is True
         return call
 
     def render(self, call: HookCall, outcome: HookOutcome) -> Rendered:
@@ -100,6 +119,12 @@ class CodexAdapter(Adapter):
             if outcome.observed:
                 return _out({"systemMessage": "⚠ interlock flagged this tool output (Codex "
                                               "hooks cannot withhold it): {}".format(outcome.reason)}), "", 0
+            return "", "", 0
+        if call.kind in ("prompt", "stop"):
+            if outcome.verdict == Verdict.BLOCK:
+                return _out({"decision": "block", "reason": outcome.message}), "", 0
+            if outcome.observed:
+                return _out({"systemMessage": outcome.message}), "", 0
             return "", "", 0
         if call.kind != "pre":
             return "", "", 0
@@ -119,10 +144,18 @@ class CodexAdapter(Adapter):
     def render_lifecycle(self, call: HookCall, summary: str) -> Rendered:
         return _out({"continue": True, "systemMessage": "🔒 interlock: {}".format(summary)}), "", 0
 
+    def render_unchecked_stop(self, call: HookCall, summary: str) -> Rendered:
+        return self.render_lifecycle(call, summary)
+
     def render_error(self, call: Optional[HookCall], message: str, *, fail_open: bool) -> Rendered:
-        if fail_open or (call is not None and call.kind != "pre"):
+        if fail_open or (call is not None and call.kind not in ("pre", "prompt")):
             return _out({"systemMessage": "⚠ interlock is NOT enforcing: {} "
                                           "(run: interlock doctor)".format(message)}), "", 0
+        if call is not None and call.kind == "prompt":
+            return _out({"decision": "block",
+                         "reason": "interlock could not check this prompt ({}); refused "
+                                   "fail-closed. Run `interlock doctor` outside the "
+                                   "agent.".format(message)}), "", 0
         return "", "interlock could not decide ({}); denied fail-closed. Run `interlock doctor` " \
                    "outside the agent.\n".format(message), 2
 

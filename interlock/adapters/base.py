@@ -22,6 +22,14 @@ prompt - a human outside the agent's process decides - and is recorded with
 ``approval="delegated:<agent>"``; the PostToolUse receipt with the same
 ``call_id`` then shows whether the tool ran.
 
+Two events are not tool calls. A ``prompt`` (the user's own message) is
+scanned for credentials and refused, or flagged, by kind and count - the value
+is never echoed. A ``stop`` (the agent saying it is done) is answered from the
+open obligations of every ``obligations`` rule and, under ``--patch-gate
+block``, from whether the working tree's edits passed ``interlock patch gate``;
+neither consults the policy's ``evaluate``, so asking cannot consume an
+obligation.
+
 Hooks are cooperative, not a boundary: a call the agent makes outside its
 hooked tools is not seen. Run the agent itself under a sandbox for
 containment.
@@ -31,6 +39,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -48,6 +57,33 @@ PATH_ARGS = ("file_path", "notebook_path", "path")
 #: Longest hook payload read from stdin.
 MAX_PAYLOAD = 16 * 1024 * 1024
 
+#: How much of a prompt is scanned for credentials: its first 2 MiB of UTF-8.
+#: A credential past the bound is not seen.
+MAX_PROMPT_SCAN = 2 * 1024 * 1024
+
+#: The credential entities of :mod:`interlock.masking` a prompt is scanned for,
+#: with the singular and plural label a refusal names each by. Personal data
+#: (an email address, a phone or card number, a national id) is the user's own
+#: to send, so none of it is on this list.
+PROMPT_CREDENTIALS: Dict[str, Tuple[str, str]] = {
+    "AWS_ACCESS_KEY": ("AWS access key", "AWS access keys"),
+    "GITHUB_TOKEN": ("GitHub token", "GitHub tokens"),
+    "SLACK_TOKEN": ("Slack token", "Slack tokens"),
+    "GOOGLE_API_KEY": ("Google API key", "Google API keys"),
+    "STRIPE_KEY": ("Stripe key", "Stripe keys"),
+    "API_KEY": ("API key", "API keys"),
+    "JWT": ("JSON web token", "JSON web tokens"),
+    "PRIVATE_KEY": ("private key", "private keys"),
+    "URL_PASSWORD": ("password in a URL", "passwords in URLs"),
+}
+
+#: The values ``--prompt-secrets`` and ``--stop-check`` take.
+CHECK_MODES = ("block", "warn", "off")
+
+#: Seconds the stop check's git work may take before the stop is let through:
+#: well inside the 30 s the installed hook is given.
+STOP_GIT_DEADLINE = 20.0
+
 #: ``(stdout, stderr, exit code)`` - what the hook process emits.
 Rendered = Tuple[str, str, int]
 
@@ -59,7 +95,7 @@ class HookCall:
     """One hook invocation, normalized."""
 
     agent: str
-    kind: str  # pre | post | failure | lifecycle | ignore
+    kind: str  # pre | post | failure | prompt | stop | lifecycle | ignore
     event_name: str
     tool_name: str = ""
     tool_input: Dict[str, Any] = field(default_factory=dict)
@@ -74,6 +110,11 @@ class HookCall:
     can_rewrite_result: bool = False
     can_block_result: bool = False
     native: Dict[str, Any] = field(default_factory=dict)
+    # A ``prompt``'s text; scanned, digested, never echoed.
+    prompt: str = ""
+    # On a ``stop``: the agent is already continuing because a stop hook
+    # kept it working, so a second refusal would loop.
+    stop_hook_active: bool = False
 
 
 @dataclass
@@ -122,6 +163,10 @@ class Adapter:
         return result_payload(call.result), _same
 
     def render_lifecycle(self, call: HookCall, summary: str) -> Rendered:
+        return "", "", 0
+
+    def render_unchecked_stop(self, call: HookCall, summary: str) -> Rendered:
+        """A stop with ``--stop-check off``: what the hook said before it had one."""
         return "", "", 0
 
     def render_error(self, call: Optional[HookCall], message: str, *, fail_open: bool) -> Rendered:
@@ -328,7 +373,8 @@ def _policy_artifact(engine: Any) -> Optional[str]:
 
 def run_hook(adapter: Adapter, payload: Dict[str, Any], engine: Any, *,
              enforcement: str = "blocking", reviews: Any = None,
-             review_mode: str = "fallback") -> Rendered:
+             review_mode: str = "fallback", prompt_secrets: str = "block",
+             stop_check: str = "block") -> Rendered:
     """Decide one hook invocation and render the agent's reply.
 
     ``reviews`` is a :class:`interlock.reviews.ReviewQueue`. With
@@ -336,17 +382,29 @@ def run_hook(adapter: Adapter, payload: Dict[str, Any], engine: Any, *,
     can't ask about itself (Codex, Cursor file reads): the call is refused with
     a pending review id, and the identical retry runs once a human approves.
     ``"always"`` routes every escalation through the queue, ``"off"`` never.
+
+    ``prompt_secrets`` and ``stop_check`` (``block``, ``warn`` or ``off``) set
+    what a credential in the user's prompt and an unfinished stop do. Monitor
+    mode never blocks, so there both ``block`` settings act as ``warn``.
     """
+    for name, mode in (("prompt_secrets", prompt_secrets), ("stop_check", stop_check)):
+        if mode not in CHECK_MODES:
+            raise ValueError("{} must be one of {} (got {!r})".format(
+                name, ", ".join(CHECK_MODES), mode))
     call = adapter.parse(payload)
     if call.kind == "ignore":
         return adapter.render(call, HookOutcome(Verdict.ALLOW))
+    if call.kind in ("prompt", "stop"):
+        mode = prompt_secrets if call.kind == "prompt" else stop_check
+        if enforcement == "monitor" and mode == "block":
+            mode = "warn"
+        if call.kind == "prompt":
+            return _decide_prompt(adapter, call, engine, mode)
+        if mode == "off":
+            return adapter.render_unchecked_stop(call, _lifecycle_summary(engine))
+        return _decide_stop(adapter, call, engine, mode)
     if call.kind == "lifecycle":
-        size = len(engine) if hasattr(engine, "__len__") else None
-        epoch = epoch_of(engine)
-        summary = "policy active{}{}".format(
-            " ({} rules)".format(size) if size is not None else "",
-            ", epoch {}".format(epoch) if epoch else "")
-        return adapter.render_lifecycle(call, summary)
+        return adapter.render_lifecycle(call, _lifecycle_summary(engine))
     if call.kind == "failure":
         _record_failure(call, engine)
         return _decide_failure(adapter, call, engine, enforcement)
@@ -621,6 +679,336 @@ def _record_failure(call: HookCall, engine: Any) -> None:
     emit_receipt(event, Decision(Verdict.ALLOW, "tool failed"), policy_epoch=epoch_of(engine, event),
                  outcome="failed", enforcer=enforcer, phase="outcome",
                  policy_artifact=_policy_artifact(engine))
+
+
+def _lifecycle_summary(engine: Any) -> str:
+    size = len(engine) if hasattr(engine, "__len__") else None
+    epoch = epoch_of(engine)
+    return "policy active{}{}".format(
+        " ({} rules)".format(size) if size is not None else "",
+        ", epoch {}".format(epoch) if epoch else "")
+
+
+# --- the user's prompt ----------------------------------------------------------
+
+PROMPT_POLICY_ID = "prompt_secrets"
+
+
+def prompt_credentials(text: Any) -> Dict[str, int]:
+    """Credential kinds in the first :data:`MAX_PROMPT_SCAN` bytes of ``text``,
+    counted by entity name: never a value, never where it was."""
+    from ..masking import Masker
+
+    if not isinstance(text, str) or not text:
+        return {}
+    head = text.encode("utf-8", "replace")[:MAX_PROMPT_SCAN].decode("utf-8", "ignore")
+    counts: Dict[str, int] = {}
+    # The entity tuple is never empty: an empty one would scan every entity,
+    # personal data included.
+    for entity, _start, _end in Masker().find(head, tuple(PROMPT_CREDENTIALS)):
+        counts[entity] = counts.get(entity, 0) + 1
+    return counts
+
+
+def credential_summary(counts: Dict[str, int]) -> str:
+    """``1 GitHub token, 2 private keys``: kinds and counts, never a value."""
+    parts: List[str] = []
+    for entity, (one, many) in PROMPT_CREDENTIALS.items():
+        count = counts.get(entity, 0)
+        if count:
+            parts.append("{} {}".format(count, one if count == 1 else many))
+    return ", ".join(parts)
+
+
+def _decide_prompt(adapter: Adapter, call: HookCall, engine: Any, mode: str) -> Rendered:
+    """Refuse (``block``) or flag (``warn``) a prompt that carries a credential.
+
+    The reason and the receipt name kinds and counts only; the receipt's
+    ``args_digest`` covers the prompt without storing it.
+    """
+    if mode == "off":
+        return "", "", 0
+    started = time.perf_counter()
+    counts = prompt_credentials(call.prompt)
+    elapsed = int((time.perf_counter() - started) * 1_000_000)
+    if not counts:
+        return "", "", 0
+    found = credential_summary(counts)
+    advice = ("rotate the credential, and pass it to the agent through an environment "
+              "variable or a file the agent reads instead")
+    event = SensorEvent(action="user_prompt", args={"prompt": call.prompt},
+                        principal=call.agent, span_id=call.session_id, cwd=call.cwd)
+    receipt = dict(phase="prompt", policy_epoch=epoch_of(engine), elapsed_us=elapsed,
+                   policy_artifact=_policy_artifact(engine))
+    if mode == "block":
+        reason = ("prompt refused: it carries {}. The text is still in the local transcript "
+                  "and history, so {}".format(found, advice))
+        emit_receipt(event, Decision(Verdict.BLOCK, reason, PROMPT_POLICY_ID, masked=counts),
+                     **receipt)
+        return adapter.render(call, HookOutcome(Verdict.BLOCK, reason, PROMPT_POLICY_ID))
+    reason = ("this prompt carries {} and was sent. It is in the local transcript and "
+              "history, so {}".format(found, advice))
+    emit_receipt(event, Decision(Verdict.ALLOW, reason, PROMPT_POLICY_ID, masked=counts),
+                 observed=True, policy_verdict="BLOCK", **receipt)
+    return adapter.render(call, HookOutcome(Verdict.ALLOW, reason, PROMPT_POLICY_ID,
+                                            Verdict.BLOCK, observed=True))
+
+
+# --- the agent stopping ---------------------------------------------------------
+
+STOP_OBLIGATIONS_POLICY_ID = "stop_obligations"
+STOP_PATCH_GATE_POLICY_ID = "stop_patch_gate"
+
+
+def _decide_stop(adapter: Adapter, call: HookCall, engine: Any, mode: str) -> Rendered:
+    """May the agent stop now? Not while an obligation it opened is still open,
+    nor - under ``--patch-gate block`` - while its edits are unverified.
+
+    ``block`` sends the agent back to work with the instruction as the reason;
+    ``warn``, and any stop the agent is already making because a stop hook
+    sent it back (``stop_hook_active``), lets it stop and tells the user
+    instead, so a stuck agent is reported, not looped. Nothing open: silent.
+    """
+    from ..obligations import subject_of
+
+    started = time.perf_counter()
+    now = time.time()
+    # The scope the obligations rule opened under: the same identity a
+    # PreToolUse event of this session carries.
+    scope = subject_of(SensorEvent(action="agent_stop", principal=call.agent,
+                                   span_id=call.session_id))
+    owed = _open_obligations(engine, scope, now)
+    # The edits are the session's, not a subagent's: a read-only subagent
+    # finishing must not be sent back to run the gate on work it never did.
+    unverified = (None if call.event_name == "SubagentStop"
+                  else _unverified_edits(engine, call.cwd))
+    elapsed = int((time.perf_counter() - started) * 1_000_000)
+    if not owed and unverified is None:
+        return "", "", 0
+
+    problems: List[str] = []
+    found: List[str] = []
+    todo: List[str] = []
+    if owed:
+        still = "; ".join(_still_required(status, now) for status in owed)
+        problems.append(still)
+        found.append("open obligations: " + still)
+        todo.append("do what is still required, or tell the user why it cannot be done")
+    if unverified is not None:
+        root, why = unverified
+        edits = "the edits in {} have not passed `interlock patch gate` ({})".format(root, why)
+        problems.append(edits)
+        found.append("unverified edits: " + edits)
+        todo.append("run `interlock patch gate` there with the repo's test command "
+                    "(`--test-cmd '...'` unless it is pytest) and fix what it reports")
+    # The receipt digests what was found - action names and a flag - never
+    # the agent's last message, which is model text.
+    args: Dict[str, Any] = {
+        "event": call.event_name,
+        "obligations": [[s.obligation.when, s.obligation.then] for s in owed],
+        "unverified_edits": unverified is not None,
+    }
+    agent_type = call.native.get("agent_type")
+    if isinstance(agent_type, str) and agent_type:
+        args["agent_type"] = agent_type
+    event = SensorEvent(action="agent_stop", args=args, principal=call.agent,
+                        span_id=call.session_id, cwd=call.cwd)
+    policy_id = STOP_OBLIGATIONS_POLICY_ID if owed else STOP_PATCH_GATE_POLICY_ID
+    receipt = dict(phase="stop", policy_epoch=epoch_of(engine), elapsed_us=elapsed,
+                   policy_artifact=_policy_artifact(engine))
+    if mode == "block" and not call.stop_hook_active:
+        reason = "do not stop yet: {}. Before you finish, {}".format(
+            "; ".join(problems), "; and ".join(todo))
+        emit_receipt(event, Decision(Verdict.BLOCK, reason, policy_id), **receipt)
+        return adapter.render(call, HookOutcome(Verdict.BLOCK, reason, policy_id))
+    reason = "the agent stopped with " + " and ".join(found)
+    emit_receipt(event, Decision(Verdict.ALLOW, reason, policy_id), observed=True,
+                 policy_verdict="BLOCK", **receipt)
+    return adapter.render(call, HookOutcome(Verdict.ALLOW, reason, policy_id, Verdict.BLOCK,
+                                            observed=True))
+
+
+def _still_required(status: Any, now: float) -> str:
+    """``after `deploy`, `approve` is still required (opened 4 min ago, due in 6 min)``."""
+    left = status.required_by - now
+    due = "due in {}".format(_span(left)) if left >= 0 else "overdue by {}".format(_span(-left))
+    return "after `{}`, `{}` is still required (opened {} ago, {})".format(
+        status.obligation.when, status.obligation.then, _span(now - status.opened_at), due)
+
+
+def _span(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    if seconds < 60:
+        return "{} s".format(int(seconds))
+    if seconds < 3600:
+        return "{} min".format(int(round(seconds / 60.0)))
+    hours, rest = divmod(int(round(seconds / 60.0)), 60)
+    return "{} h {} min".format(hours, rest) if rest else "{} h".format(hours)
+
+
+def _open_obligations(engine: Any, scope: str, now: float) -> List[Any]:
+    """Every opening an ``obligations`` rule of ``engine`` still holds for ``scope``.
+
+    A rule built in code carries the query as ``open_for``. A policy file's
+    rules are wrapped (label, scope, ceiling), and a wrapper drops that
+    attribute, so a declarative rule is found by its id in the engine's
+    documents and asked through the same read-only query. An engine with no
+    local rules (a sidecar) has nothing to ask: the stop is allowed.
+    """
+    from ..detectors.obligations import open_obligations
+
+    rules = _local_rules(engine)
+    if not rules:
+        return []
+    specs = _obligation_specs(getattr(_local_engine(engine), "documents", None))
+    found: List[Any] = []
+    seen = set()
+    for rule in rules:
+        try:
+            query = getattr(rule, "open_for", None)
+            if callable(query):
+                statuses = query(scope, now)
+            else:
+                spec = specs.get(getattr(rule, "policy_id", None))
+                if spec is None:
+                    continue
+                statuses = open_obligations(spec.get("state"), spec.get("require"), scope, now)
+        except Exception:  # a stop check that cannot see an obligation lets the run stop
+            continue
+        for status in statuses:
+            key = (status.obligation.when, status.obligation.then, status.opened_at)
+            if key not in seen:
+                seen.add(key)
+                found.append(status)
+    return sorted(found, key=lambda status: status.opened_at)
+
+
+def _local_engine(engine: Any) -> Any:
+    """The engine holding the rules, through the patch gate and kill wrappers."""
+    for _ in range(8):
+        if engine is None or isinstance(getattr(engine, "_rules", None), list):
+            return engine
+        engine = getattr(engine, "inner", None)
+    return None
+
+
+def _local_rules(engine: Any) -> List[Any]:
+    local = _local_engine(engine)
+    rules = getattr(local, "_rules", None) if local is not None else None
+    return list(rules) if isinstance(rules, list) else []
+
+
+def _obligation_specs(documents: Any) -> Dict[str, Dict[str, Any]]:
+    """Rule id -> ``with`` for each ``obligations`` detector rule; the first id wins,
+    as it does when the documents are compiled. A document's ``disable`` list
+    removes the rules it names from the documents before it, so a child that
+    disables an inherited rule and redefines the id is read with its own ``with``
+    (and therefore its own ledger)."""
+    specs: Dict[str, Dict[str, Any]] = {}
+    for doc in documents if isinstance(documents, list) else []:
+        disabled = doc.get("disable") if isinstance(doc, dict) else None
+        for rule_id in disabled if isinstance(disabled, list) else []:
+            if isinstance(rule_id, str):
+                specs.pop(rule_id, None)
+        raw_rules = doc.get("rules") if isinstance(doc, dict) else None
+        for raw in raw_rules if isinstance(raw_rules, list) else []:
+            if not isinstance(raw, dict) or not isinstance(raw.get("detector"), str):
+                continue
+            name = raw["detector"].rsplit(":", 1)[-1].rsplit(".", 1)[-1]
+            rule_id, spec = raw.get("id"), raw.get("with")
+            if name == "obligations" and isinstance(rule_id, str) and isinstance(spec, dict):
+                specs.setdefault(rule_id, spec)
+    return specs
+
+
+def _unverified_edits(engine: Any, cwd: Any) -> Optional[Tuple[str, str]]:
+    """``(repo root, why)`` when the patch gate is in ``block`` mode and the
+    work tree at ``cwd`` holds code edits no passing gate record covers.
+
+    Outside a git work tree, with no ``cwd``, or when git does not answer
+    inside :data:`STOP_GIT_DEADLINE`, the answer is None: the stop goes ahead.
+    """
+    gate = _patch_gate_of(engine)
+    if gate is None or getattr(gate, "mode", None) != "block":
+        return None
+    if not isinstance(cwd, str) or not os.path.isdir(cwd):
+        return None
+    return _bounded(lambda: _edits_unverified(cwd, getattr(gate, "gates_dir", None),
+                                              getattr(gate, "key_path", None)),
+                    STOP_GIT_DEADLINE)
+
+
+def _patch_gate_of(engine: Any) -> Any:
+    from ..patch_gate import PatchGateEvaluator
+
+    for _ in range(8):
+        if engine is None or isinstance(engine, PatchGateEvaluator):
+            return engine
+        engine = getattr(engine, "inner", None)
+    return None
+
+
+def _edits_unverified(cwd: str, gates_dir: Optional[str],
+                      key_path: Optional[str]) -> Optional[Tuple[str, str]]:
+    # ``_full_diff_text`` is the diff the gate itself judges: git's, plus the
+    # untracked files an agent's patch usually adds.
+    from ..patch_gate import (PASS, _full_diff_text, default_base, diff_digest,
+                              is_artifact_path, parse_diff, read_record, repo_root,
+                              resolve_ref)
+
+    root = repo_root(cwd)
+    if root is None:
+        return None
+    text = _full_diff_text(root, default_base(root), None)
+    if not text.ok:
+        return None
+    diff = parse_diff(text.out)
+    # The gate's own non-code rule: a diff that touches no code and no test
+    # (docs, prose, images) cannot change behaviour.
+    if not any(not is_artifact_path(f.path) for f in diff.code + diff.tests):
+        return None
+    record = read_record(root, gates_dir, key_path)
+    if record is None:
+        return root, "no signed gate record covers this working tree"
+    if record.get("verdict") != PASS:
+        return root, "the latest gate run failed"
+    # A record is bound to the base it was judged against, which need not be
+    # the default one (``--base HEAD~1``).
+    base = record.get("base")
+    if isinstance(base, str) and base and diff_digest(root, base) == record.get("diff_sha256"):
+        return None
+    # A record made for committed work (``head`` is a revision) still covers the
+    # tree when HEAD is that revision and nothing that is code or a test has
+    # changed since, e.g. only an untracked scratch note was added.
+    head = record.get("head")
+    if isinstance(head, str) and head not in ("", "WORKTREE"):
+        try:
+            current = resolve_ref(root, "HEAD")
+        except Exception:
+            current = None
+        if current and current == resolve_ref(root, head):
+            since = _full_diff_text(root, current, None)
+            if since.ok:
+                later = parse_diff(since.out)
+                if not any(not is_artifact_path(f.path) for f in later.code + later.tests):
+                    return None
+    return root, "the recorded pass covers a different diff"
+
+
+def _bounded(work: Callable[[], Any], seconds: float) -> Any:
+    """``work()``, or None when it raises or is still running after ``seconds``."""
+    box: List[Any] = []
+
+    def run() -> None:
+        try:
+            box.append(work())
+        except Exception:
+            box.append(None)
+
+    thread = threading.Thread(target=run, name="interlock-stop-check", daemon=True)
+    thread.start()
+    thread.join(seconds)
+    return box[0] if box else None
 
 
 # --- settings files -------------------------------------------------------------

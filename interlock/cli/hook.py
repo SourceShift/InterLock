@@ -10,7 +10,7 @@ the command line; you do not normally run this by hand, except to test:
 
 Any error - unreadable input, a policy that will not load, a crash - denies the
 call (fail closed) unless --on-error allow, which lets the call through and
-says so loudly.
+says so loudly. A stop is never refused because of an error: it warns.
 """
 from __future__ import annotations
 
@@ -55,6 +55,13 @@ def add_arguments(parser) -> None:
     parser.add_argument("--patch-key", metavar="FILE",
                         help="patch-gate record key (default ~/.interlock/patch-gates.key, "
                              "or $INTERLOCK_PATCH_KEY)")
+    parser.add_argument("--prompt-secrets", choices=("block", "warn", "off"), default="block",
+                        help="a user prompt carrying a credential (UserPromptSubmit): refuse "
+                             "it (default), let it through with a warning, or do not scan")
+    parser.add_argument("--stop-check", choices=("block", "warn", "off"), default="block",
+                        help="an agent stopping (Stop, SubagentStop) with an obligation open "
+                             "or, under --patch-gate block, unverified edits: keep it working "
+                             "(default), only warn, or do not check")
     parser.add_argument("--flow-state", metavar="FILE", default=None,
                         help="remember poisoned tool results in this SQLite file across "
                              "processes (fragment digests only), so a later call that "
@@ -129,12 +136,17 @@ def run(args) -> int:
             # review. A malformed setting warns and notifies nothing; it never
             # changes the decision.
             queue = ReviewQueue(args.review_db, on_file=from_env())
-        stdout, stderr, code = run_hook(adapter, payload, engine,
-                                        enforcement="monitor" if args.monitor else "blocking",
-                                        reviews=queue, review_mode=args.reviews)
+        stdout, stderr, code = run_hook(
+            adapter, payload, engine, enforcement="monitor" if args.monitor else "blocking",
+            reviews=queue, review_mode=args.reviews,
+            prompt_secrets=getattr(args, "prompt_secrets", None) or "block",
+            stop_check=getattr(args, "stop_check", None) or "block")
     except Exception as exc:  # fail closed (or loudly open), never crash the agent
-        stdout, stderr, code = adapter.render_error(
-            call, "{}: {}".format(type(exc).__name__, exc)[:300], fail_open=fail_open)
+        # A prompt may hold a credential, and an exception message may quote
+        # its input: for a prompt only the exception's type reaches the reply.
+        detail = type(exc).__name__ if call is not None and call.kind == "prompt" \
+            else "{}: {}".format(type(exc).__name__, exc)
+        stdout, stderr, code = adapter.render_error(call, detail[:300], fail_open=fail_open)
     if stdout:
         sys.stdout.write(stdout + "\n")
     if stderr:

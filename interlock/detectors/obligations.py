@@ -42,20 +42,29 @@ Scope is ``span_id`` -> ``principal`` -> ``"<anon>"``, evicted oldest first
 beyond ``max_scopes``; one scope holds at most ``max_open`` openings, evicting
 its own oldest. Every reason names actions and the deadline only, so it is safe
 to put in a receipt.
+
+:func:`open_obligations` answers "what is still open for this run?" without
+changing the answer: it reads the ``state=`` file and nothing else - no apply,
+no expiry, no file created when there is none. The coding-agent ``Stop`` hook
+asks it before letting an agent finish, and each rule exposes the same query
+as ``rule.open_for(scope)``. It sees only what the ledger still holds: a
+discharged opening is gone, and so is a lapsed one the next call already met.
 """
 from __future__ import annotations
 
 import logging
+import os
+import sqlite3
 import threading
 import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from .._sqlite import LazyFile, check_state_path
+from .._sqlite import LazyFile, check_state_path, connect
 from ..actions import canonical_action
 from ..enforce import Decision
 from ..event import SensorEvent
 from ..obligation_ledger import FileLedger
-from ..obligations import Obligation, parse, subject_of
+from ..obligations import BREACHED, PENDING, Obligation, Status, parse, subject_of
 from ..policy.engine import Rule
 
 _log = logging.getLogger(__name__)
@@ -199,8 +208,69 @@ def obligations(
             return None
         return _refuse(breach[0], breach[1], now)
 
+    def open_for(scope: str, now: Optional[float] = None) -> List[Status]:
+        """The openings this rule's ledger still holds for *scope*; read-only."""
+        return _stored(state, wanted, scope, float(now_fn()) if now is None else float(now))
+
+    rule.open_for = open_for  # type: ignore[attr-defined]
     return rule
 
 
+def open_obligations(state: Optional[str], require: Sequence[object], scope: str,
+                     now: Optional[float] = None) -> List[Status]:
+    """The openings a durable ledger still holds for *scope*, oldest first.
+
+    *state* and *require* are what the rule was built with. Each entry is a
+    :class:`~interlock.obligations.Status` whose ``state`` is ``pending`` or,
+    past its deadline, ``breached``. Only the rule's current ``(when, then)``
+    pairs are reported, as the rule itself would keep them.
+
+    Read-only, and never raises: no ``state`` (the ledger lives in a process
+    that is gone), a file that does not exist, a malformed *require*, or a
+    storage fault all return an empty list - a stop check that cannot see an
+    obligation lets the run stop rather than guess.
+    """
+    try:
+        wanted = parse(require)
+        path = check_state_path(state)
+    except (TypeError, ValueError):
+        return []
+    return _stored(path, wanted, scope, time.time() if now is None else float(now))
+
+
+def _stored(state: Optional[str], wanted: Sequence[Obligation], scope: str,
+            now: float) -> List[Status]:
+    if state is None:
+        return []
+    path = os.path.abspath(os.path.expanduser(state))
+    # Opening a missing file would create it; a question must not.
+    if not os.path.isfile(path):
+        return []
+    known: Dict[Tuple[str, str], Obligation] = {}
+    for obligation in wanted:
+        known.setdefault((obligation.when, obligation.then), obligation)
+    try:
+        db = connect(path)
+        try:
+            rows = db.execute(
+                "SELECT when_, then_, opened_at, required_by FROM openings "
+                "WHERE scope = ? ORDER BY seq", (scope,)).fetchall()
+        finally:
+            db.close()
+    except (sqlite3.Error, OSError) as exc:
+        _log.warning("interlock: obligation ledger %s unreadable (%s); reporting no "
+                     "open obligations", path, exc)
+        return []
+    out: List[Status] = []
+    for when, then, opened_at, required_by in rows:
+        obligation = known.get((when, then))
+        if obligation is None:
+            continue  # a pair the policy no longer lists; the rule drops it
+        out.append(Status(obligation=obligation, scope=scope, opened_at=float(opened_at),
+                          required_by=float(required_by),
+                          state=BREACHED if now > required_by else PENDING))
+    return out
+
+
 __all__ = ["DEFAULT_MAX_OPEN", "DEFAULT_MAX_SCOPES", "ON_BREACH", "POLICY_ID",
-           "obligations"]
+           "obligations", "open_obligations"]

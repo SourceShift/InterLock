@@ -119,7 +119,7 @@ echo '{"hook_event_name":"PreToolUse","tool_name":"Bash",
 
 Any error - unreadable input, a policy that will not load, a crash - denies the
 call (fail closed) unless --on-error allow, which lets the call through and
-says so loudly.
+says so loudly. A stop is never refused because of an error: it warns.
 
 ```text
 usage: interlock hook [-h] --agent {claude-code,codex,cursor} [--policy FILE] [--artifact PATH]
@@ -127,7 +127,8 @@ usage: interlock hook [-h] --agent {claude-code,codex,cursor} [--policy FILE] [-
                       [--no-receipts] [--no-overlay] [--monitor] [--on-error {deny,allow}]
                       [--reviews {fallback,always,off}] [--review-db FILE]
                       [--patch-gate {off,block,monitor}] [--patch-gates-dir DIR]
-                      [--patch-key FILE] [--flow-state FILE]
+                      [--patch-key FILE] [--prompt-secrets {block,warn,off}]
+                      [--stop-check {block,warn,off}] [--flow-state FILE]
   --agent                    
   --policy                   policy file (default ~/.interlock/policy.json, else the built-in coding-agent pack)
   --artifact                 a manifest-delivered policy artifact, or a directory containing active.json; mutually exclusive with --policy
@@ -144,6 +145,8 @@ usage: interlock hook [-h] --agent {claude-code,codex,cursor} [--policy FILE] [-
   --patch-gate               also refuse a git commit/push/merge whose diff has not passed `interlock patch gate` (default $INTERLOCK_PATCH_GATE, else off)
   --patch-gates-dir          where patch-gate records live (default ~/.interlock/patch-gates, or $INTERLOCK_PATCH_GATES_DIR)
   --patch-key                patch-gate record key (default ~/.interlock/patch-gates.key, or $INTERLOCK_PATCH_KEY)
+  --prompt-secrets           a user prompt carrying a credential (UserPromptSubmit): refuse it (default), let it through with a warning, or do not scan
+  --stop-check               an agent stopping (Stop, SubagentStop) with an obligation open or, under --patch-gate block, unverified edits: keep it working (default), only warn, or do not check
   --flow-state               remember poisoned tool results in this SQLite file across processes (fragment digests only), so a later call that copies their text carries the taint label (default $INTERLOCK_FLOW_STATE, else process-local)
 ```
 
@@ -176,6 +179,7 @@ usage: interlock install-hook [-h] --for {claude-code,codex,cursor,all} [--setti
                               [--policy FILE] [--artifact PATH] [--sidecar PATH] [--receipts FILE]
                               [--key-file FILE] [--reviews {fallback,always,off}]
                               [--review-db FILE] [--monitor] [--patch-gate {off,block,monitor}]
+                              [--prompt-secrets {block,warn,off}] [--stop-check {block,warn,off}]
                               [--dry-run] [--uninstall]
   --for                      
   --settings                 the agent's settings file (default: its usual path)
@@ -188,6 +192,8 @@ usage: interlock install-hook [-h] --for {claude-code,codex,cursor,all} [--setti
   --review-db                review queue path
   --monitor                  install in monitor mode
   --patch-gate               also refuse a git commit/push/merge whose diff has not passed `interlock patch gate` (see docs/guides/patch-gate.md)
+  --prompt-secrets           a prompt carrying a credential: refuse it (default), warn, or do not scan
+  --stop-check               an agent stopping with an obligation open or unverified edits: keep it working (default), warn, or do not check
   --dry-run                  print the change only
   --uninstall                remove interlock's hooks
 ```

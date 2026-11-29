@@ -1,6 +1,8 @@
-"""Claude Code: PreToolUse, PostToolUse, PostToolUseFailure and SessionStart.
+"""Claude Code: tool calls, the user's prompt, and the agent stopping.
 
-Claude Code can express every interlock verdict:
+Events: PreToolUse, PostToolUse, PostToolUseFailure, SessionStart,
+UserPromptSubmit, Stop and SubagentStop. Claude Code can express every
+interlock verdict:
 
 =================  ==============================================================
 ALLOW              no output - Claude's own permission rules still apply; the
@@ -14,13 +16,22 @@ result BLOCK       PostToolUse ``decision: "block"`` plus a shape-faithful
                    ``updatedToolOutput`` withholding the output (every tool,
                    MCP included; ``decision``/``reason`` are only the note)
 result MODIFY      ``updatedToolOutput`` with the redacted output
+prompt BLOCK       UserPromptSubmit ``decision: "block"`` with the reason (shown to
+                   the user, not the model) and ``suppressOriginalPrompt: true``
+prompt warn        ``systemMessage`` only; the prompt goes through
+stop BLOCK         Stop/SubagentStop ``decision: "block"``: the reason is the
+                   instruction the (sub)agent keeps working on
+stop warn          ``systemMessage`` only; the agent stops
 =================  ==============================================================
 
+``last_assistant_message`` on a stop is model text: it is never read.
+
 Checked against the Claude Code hooks reference on 2026-10-13
-(code.claude.com/docs/en/agent-sdk/hooks). agentjail's adapter, verified on
-Claude Code 2.1.216, uses only allow/deny/ask; the rewrite and output-replacement
-paths follow the documentation and should be confirmed on your Claude Code
-version (``interlock install-hook --for claude-code`` prints how).
+(code.claude.com/docs/en/agent-sdk/hooks), and for the prompt and stop events
+on 2026-11-29 (code.claude.com/docs/en/hooks.md). agentjail's adapter, verified on
+Claude Code 2.1.216, uses only allow/deny/ask; the rewrite, output-replacement,
+prompt and stop paths follow the documentation and should be confirmed on your
+Claude Code version (``interlock install-hook --for claude-code`` prints how).
 """
 from __future__ import annotations
 
@@ -49,6 +60,9 @@ EVENTS: Dict[str, Optional[str]] = {
     "PostToolUse": "*",
     "PostToolUseFailure": "*",
     "SessionStart": None,
+    "UserPromptSubmit": None,
+    "Stop": None,
+    "SubagentStop": None,
 }
 
 
@@ -83,6 +97,15 @@ class ClaudeCodeAdapter(Adapter):
             call.result = {"error": call.error}
         elif event == "SessionStart":
             call.kind = "lifecycle"
+        elif event == "UserPromptSubmit":
+            call.kind = "prompt"
+            prompt = payload.get("prompt")
+            call.prompt = prompt if isinstance(prompt, str) else ""
+        elif event in ("Stop", "SubagentStop"):
+            # SubagentStop carries agent_id/agent_type beside the session's
+            # own scope: the subagent answers to the same obligations.
+            call.kind = "stop"
+            call.stop_hook_active = payload.get("stop_hook_active") is True
         return call
 
     def result_view(self, call: HookCall) -> Tuple[Dict[str, Any], Callable[[Any], Any]]:
@@ -127,6 +150,16 @@ class ClaudeCodeAdapter(Adapter):
             return self._render_pre(call, outcome)
         if call.kind == "post":
             return self._render_post(call, outcome)
+        if call.kind == "prompt":
+            if outcome.verdict == Verdict.BLOCK:
+                return _out({"decision": "block", "reason": outcome.message,
+                             "hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                                    "suppressOriginalPrompt": True}}), "", 0
+            return _warning(outcome)
+        if call.kind == "stop":
+            if outcome.verdict == Verdict.BLOCK:
+                return _out({"decision": "block", "reason": outcome.message}), "", 0
+            return _warning(outcome)
         return "", "", 0
 
     def _render_pre(self, call: HookCall, outcome: HookOutcome) -> Rendered:
@@ -185,9 +218,18 @@ class ClaudeCodeAdapter(Adapter):
         return _out({"systemMessage": "🔒 interlock: {}".format(summary)}), "", 0
 
     def render_error(self, call: Optional[HookCall], message: str, *, fail_open: bool) -> Rendered:
-        if fail_open:
+        # A stop never blocks on an error: an agent that cannot stop because
+        # interlock is broken is worse than the gap.
+        if fail_open or (call is not None and call.kind == "stop"):
             return _out({"systemMessage": "⚠ interlock is NOT enforcing: {} "
                                           "(run: interlock doctor)".format(message)}), "", 0
+        if call is not None and call.kind == "prompt":
+            return _out({"decision": "block",
+                         "reason": "interlock could not check this prompt ({}); refused "
+                                   "fail-closed. Run `interlock doctor` outside the "
+                                   "agent.".format(message),
+                         "hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                                "suppressOriginalPrompt": True}}), "", 0
         if call is not None and call.kind == "post":
             withheld = "[interlock withheld this tool output]"
             return _out({"decision": "block",
@@ -347,6 +389,13 @@ def _patch_context(patch: Any) -> str:
             if isinstance(line, str) and line.startswith(" "):
                 lines.append(line[1:])
     return "\n".join(lines)
+
+
+def _warning(outcome: HookOutcome) -> Rendered:
+    """A prompt or stop that goes ahead with a finding: tell the user, block nothing."""
+    if outcome.observed:
+        return _out({"systemMessage": outcome.message}), "", 0
+    return "", "", 0
 
 
 def _verb(verdict: Optional[Verdict]) -> str:

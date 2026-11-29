@@ -49,6 +49,12 @@ def add_arguments(parser) -> None:
     parser.add_argument("--patch-gate", choices=("off", "block", "monitor"),
                         help="also refuse a git commit/push/merge whose diff has not "
                              "passed `interlock patch gate` (see docs/guides/patch-gate.md)")
+    parser.add_argument("--prompt-secrets", choices=("block", "warn", "off"),
+                        help="a prompt carrying a credential: refuse it (default), warn, "
+                             "or do not scan")
+    parser.add_argument("--stop-check", choices=("block", "warn", "off"),
+                        help="an agent stopping with an obligation open or unverified "
+                             "edits: keep it working (default), warn, or do not check")
     parser.add_argument("--dry-run", action="store_true", help="print the change only")
     parser.add_argument("--uninstall", action="store_true", help="remove interlock's hooks")
 
@@ -85,6 +91,15 @@ def refuse(why):
     if agent == "cursor":
         out = ({"permission": "allow", "user_message": warn} if allow else
                {"permission": "deny", "user_message": deny, "agent_message": deny})
+    elif event in ("Stop", "SubagentStop"):
+        # Never refuse a stop: an agent that cannot stop because interlock is
+        # broken is worse than the gap.
+        out = {"systemMessage": warn}
+    elif event == "UserPromptSubmit" and not allow:
+        out = {"decision": "block", "reason": deny}
+        if agent != "codex":
+            out["hookSpecificOutput"] = {"hookEventName": "UserPromptSubmit",
+                                         "suppressOriginalPrompt": True}
     elif agent == "codex" and not allow and event in (None, "PreToolUse", "PermissionRequest"):
         err, code = deny + "\n", 2
     elif allow or agent == "codex":
@@ -158,6 +173,10 @@ def hook_command(agent: str, args) -> str:
     patch_gate = getattr(args, "patch_gate", None)
     if patch_gate and patch_gate != "off":
         parts += ["--patch-gate", shlex.quote(patch_gate)]
+    for flag, name in (("--prompt-secrets", "prompt_secrets"), ("--stop-check", "stop_check")):
+        mode = getattr(args, name, None)
+        if mode and mode != "block":  # block is the hook's own default
+            parts += [flag, shlex.quote(mode)]
     return " ".join(parts)
 
 

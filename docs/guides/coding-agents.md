@@ -220,6 +220,133 @@ With `--patch-gate block` the hook also refuses `git commit`, `git push` and
 comes from a three-state replay: the patch's tests must fail at the pre-patch
 revision and pass with the patch. See [Patch gate](patch-gate.md).
 
+## Prompts and stopping
+
+Two moments of the agent loop are not tool calls: the prompt you type, and the
+agent saying it is done. Claude Code and Codex send both to the hook
+(`UserPromptSubmit`; `Stop`, and `SubagentStop` on Claude Code). `install-hook`
+registers them; an install from an earlier version picks them up when you
+re-run `install-hook`.
+
+| | Claude Code | Codex |
+|---|---|---|
+| Refuse a prompt | `decision: block` + `suppressOriginalPrompt` | `decision: block` |
+| Keep the agent working at a stop | `decision: block`, the instruction as `reason` | `decision: block`, the instruction as `reason` |
+| Warn only | `systemMessage` | `systemMessage` |
+
+These shapes follow each agent's hooks reference (checked 2026-11-29) and have
+not been exercised against a live agent here. Cursor's prompt and stop events
+are not checked.
+
+### A credential in the prompt
+
+A pasted `.env` file or API key goes straight to the model. The hook scans the
+prompt for these credential kinds, the same patterns the redactors use:
+
+| Kind | `interlock.masking` entity |
+|---|---|
+| AWS access key id (`AKIA…`, `ASIA…`) | `AWS_ACCESS_KEY` |
+| GitHub token (`ghp_…`, `github_pat_…`) | `GITHUB_TOKEN` |
+| Slack token (`xox…-`) | `SLACK_TOKEN` |
+| Google API key (`AIza…`) | `GOOGLE_API_KEY` |
+| Stripe key (`sk_live_…`, `rk_test_…`) | `STRIPE_KEY` |
+| API key (`sk-…`, `sk-proj-…`, `sk-ant-…`) | `API_KEY` |
+| JSON web token | `JWT` |
+| PEM private key | `PRIVATE_KEY` |
+| password in a URL or database URI (`postgres://user:pw@host`) | `URL_PASSWORD` |
+
+Webhook URLs and bearer tokens have no entity today, so they are not caught, and
+neither is a credential that matches none of the patterns above (a bare
+password, an AWS secret key on its own). Personal data (an email address, a
+phone or card number, a national id) is never a reason to refuse your own
+prompt. Only the first 2 MiB of the prompt's UTF-8 bytes are scanned: a
+credential past that is not seen.
+
+A refusal names each kind with its count, never the value:
+
+```text
+interlock: prompt refused: it carries 1 GitHub token, 1 private key. The text is
+still in the local transcript and history, so rotate the credential, and pass it
+to the agent through an environment variable or a file the agent reads instead
+[prompt_secrets]
+```
+
+Refusing keeps the prompt from the model, but **not off disk**: the agent has
+already written it to its transcript and history. Rotate the credential. A
+placeholder that looks real, such as `postgres://user:password@localhost/db`
+quoted from a README, is refused too; rephrase it.
+
+### Stopping with work left
+
+On a stop, the hook asks whether the agent may finish. Two things say no:
+
+- **An open obligation.** For every [`obligations`](../reference/detectors.md)
+  rule in your policy, the openings this session (`session_id`) still has. The
+  agent is sent back with the instruction
+  ``after `deploy`, `approve` is still required (opened 4 min ago, due in 6 min)``,
+  or `overdue by …` once the deadline has passed.
+- **Unverified edits**, only with `--patch-gate block`. The session's working
+  directory is inside a git work tree, the diff from the default base changes
+  code or tests, and no signed passing record from `interlock patch gate`
+  covers that diff. The instruction is to run `interlock patch gate` with the
+  repo's test command. A diff that changes only docs and prose (the gate's own
+  non-code rule) does not hold the stop. The diff is the working tree's, not
+  this session's: code changes that were already there when the session began
+  hold the stop too, so gate them (or commit them through the gate) first. A
+  record made for committed work still covers the tree while `HEAD` is the
+  gated commit and nothing code-like changed since. `SubagentStop` skips this
+  check: a subagent finishing is not the session finishing.
+
+A hook host runs one process per event, so the stop check only remembers an
+obligation the rule wrote to its durable ledger. Give the rule a `state=` file:
+
+```json
+{"id": "deploy-then-approve", "detector": "obligations",
+ "with": {"require": [{"when": "deploy", "then": "approve", "within": 600}],
+          "state": "~/.interlock/obligations.db"}}
+```
+
+Without `state=`, the stop check has no memory of the run and lets the agent
+stop. The same holds behind `--sidecar`, whose rules live in the daemon. It sees
+what the ledger still holds: an obligation that was discharged is gone, and so
+is one that lapsed and was already refused on the run's next call. Asking never
+changes the ledger. The git work has 20 seconds; a repository that takes longer
+lets the stop through.
+
+**The loop guard.** An agent sent back to work may stop again before it is done.
+When the agent says it is already continuing because of a stop hook
+(`stop_hook_active`), the hook does not send it back a second time: it lets it
+stop, tells you in a `systemMessage`
+(`interlock: the agent stopped with open obligations: …`) and records it. Claude
+Code also caps stop-hook continuations at 8 per its hooks reference. A stuck
+agent is reported, not looped.
+
+### Modes
+
+| Flag | `block` (default) | `warn` | `off` |
+|---|---|---|---|
+| `--prompt-secrets` | refuse the prompt | let it through with a `systemMessage` | no scan |
+| `--stop-check` | keep the agent working | let it stop with a `systemMessage` | no check; Codex shows the `policy active` message as before |
+
+Pass them to `install-hook` to write them onto the hook line. `--monitor` never
+blocks, so under it both `block` settings act as `warn`. Codex already had a
+`Stop` hook: with the check on, a stop with nothing open is now silent.
+
+Every refusal or warning writes one receipt: action `user_prompt` (phase
+`prompt`, policy `prompt_secrets`, `masked` holding the counts and
+`args_digest` a digest of the prompt) or `agent_stop` (phase `stop`, policy
+`stop_obligations` or `stop_patch_gate`). A refusal is `BLOCK`; a warning, or
+a stop the loop guard let through, is `ALLOW` with `observed` set and
+`policy_verdict: BLOCK`. `interlock report` counts both, and lists the warnings
+under what monitor mode would have stopped.
+
+**When interlock is broken.** An error while checking a prompt, or a hook that
+cannot start, refuses the prompt unless `--on-error allow`. The reason names
+only the error's type (`PolicyError`, say), never its message, because a
+message can quote the prompt it was checking; run `interlock doctor` or
+`interlock policy check` outside the agent for the file and line. A stop is never refused because of an error: an agent that
+cannot stop because interlock is broken is worse than the gap, so it only warns.
+
 ## When something goes wrong
 
 Any error in the hook, whether unreadable input, a policy that won't load, or a

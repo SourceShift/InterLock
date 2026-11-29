@@ -115,3 +115,25 @@ def test_a_real_install_persists_the_artifact_flag(tmp_path, monkeypatch, capsys
     assert commands and "--artifact " + str(artifact) in commands[0]
     assert os.path.isabs(str(artifact))
     assert is_ours(commands[0])
+
+
+def test_the_prompt_and_stop_modes_are_written_only_when_not_the_default():
+    command = hook_command("codex", flags(prompt_secrets="warn", stop_check="off"))
+    argv = shlex.split(command)
+    assert argv[argv.index("--prompt-secrets"):] == [
+        "--prompt-secrets", "warn", "--stop-check", "off"]
+    assert is_ours(command)
+    for value in ("block", None):
+        command = hook_command("claude-code", flags(prompt_secrets=value, stop_check=value))
+        assert "--prompt-secrets" not in command and "--stop-check" not in command
+
+
+def test_an_installed_stop_mode_reaches_the_hook(tmp_path, capsys):
+    settings = tmp_path / "settings.json"
+    assert main(["install-hook", "--for", "claude-code", "--settings", str(settings),
+                 "--stop-check", "warn"]) == 0
+    hooks = json.loads(settings.read_text(encoding="utf-8"))["hooks"]
+    command = hooks["Stop"][0]["hooks"][0]["command"]
+    assert shlex.split(command)[-2:] == ["--stop-check", "warn"]
+    assert all(entry["hooks"][0]["command"] == command
+               for entries in hooks.values() for entry in entries)

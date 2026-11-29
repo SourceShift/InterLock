@@ -298,6 +298,10 @@ def test_claude_install_merges_and_is_idempotent(home):
     ours = [h for h in pre if "interlock hook --agent claude-code" in h["hooks"][0]["command"]]
     assert len(ours) == 1 and ours[0]["matcher"] == "*"
     assert "matcher" not in data["hooks"]["SessionStart"][0]
+    for event in ("UserPromptSubmit", "Stop", "SubagentStop"):
+        [entry] = data["hooks"][event]
+        assert "matcher" not in entry and entry["hooks"][0]["timeout"] == 30
+        assert "interlock hook --agent claude-code" in entry["hooks"][0]["command"]
     assert (home / ".claude" / "settings.json.interlock-bak").exists()
     assert (home / ".interlock" / "policy.json").exists()
     assert oct((home / ".interlock" / "receipts.key").stat().st_mode & 0o777) == "0o600"
@@ -325,6 +329,38 @@ def test_codex_install_and_feature_flag(home):
     data = json.loads((home / ".codex" / "hooks.json").read_text())
     assert data["hooks"]["PreToolUse"][0]["matcher"] == "^(Bash|apply_patch|mcp__.*)$"
     assert data["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] == 30
+    for event in ("UserPromptSubmit", "Stop"):
+        [entry] = data["hooks"][event]
+        assert entry["matcher"] == "" and "interlock hook --agent codex" in entry["hooks"][0]["command"]
+
+
+def test_codex_reinstall_adds_the_prompt_and_stop_hooks_once(home):
+    hooks = home / ".codex" / "hooks.json"
+    hooks.parent.mkdir()
+    # An install from before the prompt hook existed: Stop is already there.
+    old = {"type": "command", "command": "/usr/bin/python3 -m interlock hook --agent codex"}
+    hooks.write_text(json.dumps({"hooks": {"Stop": [{"matcher": "", "hooks": [old]}]}}))
+    for _ in range(2):
+        assert main(["install-hook", "--for", "codex"]) == 0
+    data = json.loads(hooks.read_text())["hooks"]
+    for event in ("UserPromptSubmit", "Stop"):
+        ours = [h for e in data[event] for h in e["hooks"]]
+        assert len(ours) == 1 and ours[0]["command"] != old["command"]
+    assert main(["install-hook", "--for", "codex", "--uninstall"]) == 0
+    assert json.loads(hooks.read_text())["hooks"] == {}
+
+
+def test_prompt_and_stop_events_parse_to_their_kinds():
+    claude, codex = get_adapter("claude-code"), get_adapter("codex")
+    call = claude.parse({"hook_event_name": "UserPromptSubmit", "prompt": "hi", "session_id": "s"})
+    assert (call.kind, call.prompt, call.session_id) == ("prompt", "hi", "s")
+    for event in ("Stop", "SubagentStop"):
+        call = claude.parse({"hook_event_name": event, "stop_hook_active": True})
+        assert (call.kind, call.stop_hook_active) == ("stop", True)
+    assert codex.parse({"hook_event_name": "UserPromptSubmit", "prompt": "hi"}).kind == "prompt"
+    call = codex.parse({"hook_event_name": "Stop", "stop_hook_active": "yes"})
+    assert (call.kind, call.stop_hook_active) == ("stop", False)  # only a real true counts
+    assert codex.parse({"hook_event_name": "SessionStart"}).kind == "lifecycle"
 
 
 @pytest.mark.parametrize("before, result, after_contains", [

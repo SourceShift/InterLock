@@ -11,6 +11,29 @@ breaking changes land.
 
 ### Added
 
+- **The coding-agent hooks guard the user's prompt and the agent stopping.**
+  `UserPromptSubmit` (Claude Code, Codex) scans the first 2 MiB of the prompt
+  for the credential entities of `interlock.masking` - cloud, GitHub, Slack,
+  Google, Stripe and `sk-` API keys, JWTs, PEM private keys and passwords in
+  URLs, never personal data - and refuses it with the kinds and counts ("1
+  GitHub token, 1 private key"), never the value, and a reminder that the text
+  is still in the local transcript, so rotate it. `Stop` (both) and
+  `SubagentStop` (Claude Code) keep the agent working while an `obligations`
+  rule with a `state=` ledger still has an opening for the session, read
+  through the new read-only `open_obligations()`, or, under `--patch-gate
+  block`, while the working tree's code edits have no passing gate record; a
+  stop the agent is already making because of a stop hook only warns, so it
+  cannot loop. `interlock hook --prompt-secrets` and `--stop-check` take
+  `block` (default), `warn` or `off`, and `install-hook` writes them onto the
+  hook line. A hook that cannot start refuses the prompt but never the stop.
+  Receipts are `user_prompt` (phase `prompt`, `masked` counts) and `agent_stop`
+  (phase `stop`), and `interlock report` counts both. Re-run `install-hook` to
+  register the new events: Claude Code's `UserPromptSubmit`, `Stop` and
+  `SubagentStop`, and Codex's `UserPromptSubmit`. An existing Codex install
+  already runs the stop check on its next `Stop`, which is now silent when
+  nothing is open (`--stop-check off` restores the old message), but it scans no
+  prompt until it is reinstalled.
+
 - **Receipt logs export as W3C PROV (JSON-LD).** `interlock report FILE --prov`
   and `interlock.prov.to_prov()` write a log in the vocabulary that auditors and
   PROV-aware graph tools already read. The document has one `prov:Activity` per

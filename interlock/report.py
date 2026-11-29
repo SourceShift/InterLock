@@ -35,7 +35,9 @@ from .receipt import Receipt, Verifier, hmac_sha256, verify_chain
 
 _DURATION = re.compile(r"^(\d+(?:\.\d+)?)([smhdw])$")
 _UNIT = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
-_DECISION_PHASES = ("call", "result")
+#: Receipt phases that record a decision: a tool call, its result, the user's
+#: prompt (the credential scan) and the agent stopping (the stop check).
+_DECISION_PHASES = ("call", "result", "prompt", "stop")
 
 #: The built-in detectors whose verdict says an instruction-override signature
 #: arrived inside delivered content. A detector keeps its own ``policy_id`` on
@@ -106,7 +108,10 @@ def summarize(
     decisions = [r for r in window if r.phase in _DECISION_PHASES
                  and r.action != "receipts.dropped"]
     enforced = [r for r in decisions if not r.observed]
-    observed = [r for r in decisions if r.observed and r.verdict != "ALLOW"]
+    # A monitor receipt carries the policy's own verdict; a prompt or stop
+    # check that only warned records ALLOW with the verdict it held back.
+    observed = [r for r in decisions if r.observed and (
+        r.verdict != "ALLOW" or r.policy_verdict not in (None, "ALLOW"))]
     calls = [r for r in enforced if r.phase == "call"]
 
     verdicts = Counter(r.verdict for r in enforced)
@@ -118,7 +123,8 @@ def summarize(
             rule_counts[r.policy_id or "(unnamed)"][r.verdict] += 1
 
     would: Counter = Counter(
-        (r.verdict, r.action, r.policy_id or "(unnamed)") for r in observed
+        (r.verdict if r.verdict != "ALLOW" else r.policy_verdict, r.action,
+         r.policy_id or "(unnamed)") for r in observed
     )
 
     escalations = Counter(r.approval for r in enforced if r.approval)
@@ -136,6 +142,9 @@ def summarize(
 
     masked: Counter = Counter()
     for r in enforced:
+        # A refused prompt records the credentials it found, but nothing was masked.
+        if r.phase == "prompt":
+            continue
         for entity, count in (r.masked or {}).items():
             masked[entity] += count
     # Estimated token spend: the per-event estimate a token-accounting rule
@@ -158,7 +167,9 @@ def summarize(
             "receipts": len(window),
             "decisions": len(enforced),
             "calls": len(calls),
-            "results": len(enforced) - len(calls),
+            "results": sum(1 for r in enforced if r.phase == "result"),
+            "prompts": sum(1 for r in enforced if r.phase == "prompt"),
+            "stops": sum(1 for r in enforced if r.phase == "stop"),
             "sessions": len({r.span_id for r in window if r.span_id}),
             "principals": len({r.principal for r in window if r.principal}),
         },
@@ -361,8 +372,10 @@ def render(summary: Dict[str, Any], verified: Dict[str, Optional[str]], *,
 
     totals = summary["totals"]
     verdicts = summary["verdicts"]
-    lines.append("Decisions:        {} ({} calls, {} results)".format(
-        totals["decisions"], totals["calls"], totals["results"]))
+    lines.append("Decisions:        {} ({} calls, {} results{})".format(
+        totals["decisions"], totals["calls"], totals["results"], "".join(
+            ", {} {}".format(totals[key], key if totals[key] != 1 else key[:-1])
+            for key in ("prompts", "stops") if totals.get(key))))
     lines.append("Sessions:         {}   principals: {}".format(
         totals["sessions"], totals["principals"]))
     lines.append("Allow/Rewrite/Block/Escalate: {} / {} / {} / {}".format(
