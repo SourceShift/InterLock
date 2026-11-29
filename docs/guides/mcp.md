@@ -460,6 +460,21 @@ skipped, because a hostile regex could hang the process, and a schema that
 cannot be read is ignored rather than enforced. A listing that is not a
 listing, or that names more than 1 024 tools, registers nothing.
 
+To turn those same facts into a policy you review and own, record a listing and
+draft a [starter policy](policies.md#start-from-your-tool-listings) from it:
+
+```bash
+interlock policy starter --listing github-tools.json --server github --out starter.json
+interlock policy check starter.json
+```
+
+The starter reads hints and schemas the way a guarded session does. The explicit
+hints place each tool in the vocabulary, and each schema becomes a contract, at
+the operator layer this time. A policy's contracts do run their patterns, so the
+starter strips every server `pattern` and lists it for you to add back after
+review. The command only reads listings that were already recorded, and it never
+launches a server. Nothing it writes is enforced until you install it.
+
 ## Make approvals expire
 
 A one-time "yes" from a review three months ago shouldn't still be in force

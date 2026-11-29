@@ -274,6 +274,9 @@ interlock policy lint policy.json                 # rules that can never work
 interlock policy classes                          # the action vocabulary
 interlock policy classes --action gmail.sendMessage
 interlock policy classes --receipts receipts.jsonl --policy policy.json
+interlock policy starter --listing github-tools.json --server github --out starter.json
+some-mcp-client list-tools --json | interlock policy starter --listing - --out starter.json
+interlock policy starter --listing corpus.json --out starter.json --json
 ```
 
 `check` loads the file the way the guard will: it lists the rules, the locked
@@ -288,9 +291,22 @@ lists the actions a receipt log saw that no class covers, most calls first -
 the tools a `{"class": "unclassified"}` rule would stop. `--policy` applies
 that policy's `"vocabulary"` first.
 
-Exit codes: 0 valid / available / nothing to report, 1 an invalid artifact, a
-file with quarantined rules, or a lint finding, 2 does not load / unavailable,
-3 a receipt log that cannot be read, 64 bad action or usage.
+`starter` drafts a reviewable policy from recorded MCP tool listings (a
+`tools/list` result, a list of tools, or a drift corpus): each tool placed in
+the vocabulary from its explicit hints, each published schema turned into a
+tool contract with every server-supplied `pattern` stripped, and escalations
+for unclassified and destructive tools. `--server` names the server of the
+`--listing` before it; `-` reads stdin. The draft must load and lint clean
+before it is written. It only writes the file you name - it installs, enables
+and trusts nothing, and launches no server - so review it with `check` and
+`lint`, then tighten it with `interlock scope suggest` and `interlock learn`.
+
+Exit codes: 0 valid / available / nothing to report / wrote the starter, 1 an
+invalid artifact, a file with quarantined rules, or a lint finding, 2 does not
+load / unavailable, 3 a receipt log that cannot be read, or a listing that
+cannot be read or holds no usable tool, or a starter that would not load or
+lint clean (nothing is written), 64 bad action or usage (an existing `--out`
+without `--force` included).
 
 ```text
 usage: interlock policy [-h] ACTION ...
@@ -300,6 +316,8 @@ usage: interlock policy show [-h] name
 usage: interlock policy verify [-h] --artifact PATH [--json]
 usage: interlock policy doctor [-h] [--json]
 usage: interlock policy classes [-h] [--action NAME] [--receipts FILE] [--policy FILE] [--json]
+usage: interlock policy starter [-h] [--listing FILE] [--server NAME] [--out FILE] [--force]
+                                [--json]
 ```
 
 ## `interlock learn`

@@ -285,6 +285,9 @@ flowchart LR
 
 - **Using MCP or LangChain?** Wrap a whole session or tool list at once:
   [integrations](guides/integrations.md) and [MCP](guides/mcp.md).
+- **A first policy for your MCP servers:** `interlock policy starter` drafts
+  one you can review from the servers' recorded tool listings; see
+  [start from your tool listings](guides/policies.md#start-from-your-tool-listings).
 - **Writing real rules:** [writing rules](guides/writing-rules.md) goes from
   one-liners to result-phase rules and tests.
 - **Picking detectors:** [detectors guide](guides/detectors.md) has starter sets

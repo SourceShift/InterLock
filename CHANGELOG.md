@@ -11,6 +11,32 @@ breaking changes land.
 
 ### Added
 
+- **`interlock policy starter`: a reviewable first policy from tool listings.**
+  Writing a first policy means naming every tool and deciding what each one
+  does, but an MCP server already publishes most of that in its `tools/list`
+  answer. The new command reads one or more recorded listings (a `tools/list`
+  result, a bare list of tools, or a drift corpus whose surfaces each count as
+  a server; `--listing -` reads stdin, `--server` names the server of the
+  `--listing` before it) and writes a draft with three parts. The
+  `"vocabulary"` places each tool the built-in vocabulary does not already
+  classify from its explicit hints, exactly as `classify_listing` reads them.
+  The `"tools"` section holds one blocking contract per published
+  `inputSchema` / `outputSchema`. The rules escalate every unclassified tool,
+  then every `write.delete` one. A drafted contract is never stricter than the
+  server's schema. Every server-supplied `pattern` is stripped, because a
+  policy contract runs its patterns, and is listed with its JSON Pointer so the
+  operator can add it back after review. Keywords the validator does not check
+  are dropped and counted. The output is deterministic: tools are sorted, and
+  a tool two servers publish keeps the first server's entry by name, which the
+  summary notes. The draft must load and lint clean before it is written. It
+  is never auto-enforced: the command installs, enables and trusts nothing and
+  never launches a server. It is the top-down half; `interlock scope suggest`
+  and `interlock learn` tighten it from real traffic. `interlock/starter.py`
+  exposes the same draft as `draft(listings) -> (document, notes)`. Exit codes:
+  0 wrote, 3 an unreadable or empty listing or a draft that would not load or
+  lint (nothing written), 64 usage, including an existing `--out` without
+  `--force`.
+
 - **Tool contracts: the shape a tool's arguments and its result must have.** A
   model hallucinates arguments - a `refund_id` in the wrong format, a negative
   amount, an `is_admin` nobody asked for - and a tool returns the wrong shape,

@@ -56,6 +56,90 @@ rule set exactly as it was.
 There is no `allow` verdict. The engine allows by default, and a block from any
 rule always wins.
 
+## Start from your tool listings
+
+`interlock policy starter` drafts a first policy from what your MCP servers
+already publish. A server answers `tools/list` with each tool's name, its
+`inputSchema`, and optionally an `outputSchema` and `annotations`. Record that
+answer once, then hand it to the command:
+
+```bash
+interlock policy starter --listing github-tools.json --server github --out starter.json
+some-mcp-client list-tools --json | interlock policy starter --listing - --out starter.json
+interlock policy check starter.json         # review it, then install it
+interlock policy lint starter.json
+```
+
+A listing is a `tools/list` result (`{"tools": [...]}`), a bare list of tools,
+or a [drift corpus](../reference/cli.md#interlock-drift), where each surface
+counts as one server. Repeat `--listing` for several servers. `--server` names
+the server of the `--listing` before it, and `--listing -` reads one listing
+from stdin. Take a listing where `create_issue` carries `openWorldHint`,
+`delete_branch` carries `destructiveHint`, and `frobnicate` carries no hints.
+The command writes:
+
+```json
+{
+  "version": 1,
+  "name": "generated-starter-1-server-3-tools",
+  "description": "A generated starter policy, drafted by interlock policy starter ...",
+  "vocabulary": {"create_issue": "egress.network", "delete_branch": "write.delete"},
+  "tools": {
+    "create_issue": {
+      "input": {"type": "object", "required": ["title"],
+                "properties": {"title": {"type": "string", "maxLength": 200},
+                               "repo": {"type": "string"}}},
+      "on_violation": "block"}
+  },
+  "rules": [
+    {"id": "unclassified-escalate", "verdict": "escalate",
+     "reason": "no class for this tool yet: classify it in \"vocabulary\"",
+     "when": {"class": "unclassified"}},
+    {"id": "destructive-escalate", "verdict": "escalate", "reason": "destructive tool",
+     "when": {"class": "write.delete"}}
+  ]
+}
+```
+
+- **Vocabulary.** A tool the built-in vocabulary already classifies keeps its
+  classes. Any other tool is placed from its *explicit* hints, read the same way
+  `classify_listing` reads them. `openWorldHint: true` gives `egress.network`.
+  `destructiveHint: true`, unless `readOnlyHint: true` is also set, gives
+  `write.delete`. A tool with neither hint stays
+  [unclassified](#classes-and-synonyms), and that includes a tool with only
+  `readOnlyHint`: a server cannot silence an escalation by calling its own tool
+  harmless. The first rule asks a human before an unclassified tool runs, until
+  you classify it.
+- **Contracts.** Each published schema becomes a [tool contract](#tool-contracts)
+  (`inputSchema` becomes `input`, `outputSchema` becomes `output`) that blocks a
+  call or a result that does not fit. A drafted contract is never stricter than
+  the schema the server declared. Keywords the validator does not check (`$ref`,
+  `format`, `oneOf` ...) are dropped and counted. Annotations such as
+  `description` are dropped too, so no text written by the server ends up in
+  your file.
+- **Patterns are stripped.** A policy contract's `pattern` runs in your process,
+  and a regex that comes from a server is not trusted, so every `pattern` is
+  removed. The command lists each one with its tool, part, JSON Pointer and the
+  regex itself, so you can add back the ones you have reviewed.
+
+The summary also lists the unclassified tools, a histogram of classes, the
+dropped keywords and any skipped entry. When two servers publish the same tool,
+it says which one was kept: the first by server name. `--json` prints the same
+summary as JSON. The output is deterministic: the same listings in any order
+give a byte-identical file.
+
+The starter is **never auto-enforced**. The command writes the file you name
+and nothing else. It installs, enables and trusts nothing, and it never launches
+a server. It refuses to write a draft that would not load or that has a lint
+finding. The starter is the top-down half. Once real traffic flows,
+`interlock scope suggest` and [`interlock learn`](#learning-a-baseline-from-receipts)
+tighten it from what the agent actually did.
+
+Exit codes: `0` wrote the starter; `3` a listing could not be read or held no
+usable tool, or the draft would not load or lint clean (no file is written in
+those cases); `64` the command line was wrong, including an existing `--out`
+without `--force`.
+
 ## Learning a baseline from receipts
 
 `interlock learn` drafts a policy from what your guard actually allowed, so a

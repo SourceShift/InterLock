@@ -9,6 +9,9 @@
   interlock policy classes                          # the action vocabulary
   interlock policy classes --action gmail.sendMessage
   interlock policy classes --receipts receipts.jsonl --policy policy.json
+  interlock policy starter --listing github-tools.json --server github --out starter.json
+  some-mcp-client list-tools --json | interlock policy starter --listing - --out starter.json
+  interlock policy starter --listing corpus.json --out starter.json --json
 
 `check` loads the file the way the guard will: it lists the rules, the locked
 ones, any rule quarantined as invalid (with why), and each overlay's status.
@@ -22,14 +25,44 @@ lists the actions a receipt log saw that no class covers, most calls first -
 the tools a `{"class": "unclassified"}` rule would stop. `--policy` applies
 that policy's `"vocabulary"` first.
 
-Exit codes: 0 valid / available / nothing to report, 1 an invalid artifact, a
-file with quarantined rules, or a lint finding, 2 does not load / unavailable,
-3 a receipt log that cannot be read, 64 bad action or usage.
+`starter` drafts a reviewable policy from recorded MCP tool listings (a
+`tools/list` result, a list of tools, or a drift corpus): each tool placed in
+the vocabulary from its explicit hints, each published schema turned into a
+tool contract with every server-supplied `pattern` stripped, and escalations
+for unclassified and destructive tools. `--server` names the server of the
+`--listing` before it; `-` reads stdin. The draft must load and lint clean
+before it is written. It only writes the file you name - it installs, enables
+and trusts nothing, and launches no server - so review it with `check` and
+`lint`, then tighten it with `interlock scope suggest` and `interlock learn`.
+
+Exit codes: 0 valid / available / nothing to report / wrote the starter, 1 an
+invalid artifact, a file with quarantined rules, or a lint finding, 2 does not
+load / unavailable, 3 a receipt log that cannot be read, or a listing that
+cannot be read or holds no usable tool, or a starter that would not load or
+lint clean (nothing is written), 64 bad action or usage (an existing `--out`
+without `--force` included).
 """
 from __future__ import annotations
 
+import argparse
 import json
+import re
 import sys
+
+EXIT_OK = 0
+EXIT_UNUSABLE = 3
+EXIT_USAGE = 64
+
+
+class _Ordered(argparse.Action):
+    """Record ``--listing`` and ``--server`` in command-line order, so a
+    ``--server`` binds to the ``--listing`` before it. Problems are found by
+    :func:`_starter`, which can exit 64 (argparse would exit 2)."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        seen = list(getattr(namespace, self.dest, None) or [])
+        seen.append((self.const, values))
+        setattr(namespace, self.dest, seen)
 
 
 def add_arguments(parser) -> None:
@@ -58,6 +91,19 @@ def add_arguments(parser) -> None:
     classes.add_argument("--policy", metavar="FILE",
                          help="apply this policy file's vocabulary first")
     classes.add_argument("--json", action="store_true")
+    starter = sub.add_parser(
+        "starter", help="draft a reviewable policy from recorded tool listings")
+    starter.add_argument("--listing", action=_Ordered, const="listing", dest="starter_inputs",
+                         default=None, metavar="FILE",
+                         help="a recorded tools/list result, list of tools or drift corpus; "
+                              "- reads stdin (repeatable)")
+    starter.add_argument("--server", action=_Ordered, const="server", dest="starter_inputs",
+                         default=None, metavar="NAME",
+                         help="the server the preceding --listing came from")
+    starter.add_argument("--out", metavar="FILE", default=None,
+                         help="where to write the starter policy (required)")
+    starter.add_argument("--force", action="store_true", help="overwrite an existing --out")
+    starter.add_argument("--json", action="store_true", help="print a machine summary")
 
 
 def run(args) -> int:
@@ -79,6 +125,8 @@ def run(args) -> int:
         return _doctor(args)
     if args.policy_command == "classes":
         return _classes(args)
+    if args.policy_command == "starter":
+        return _starter(args)
     if args.policy_command == "lint":
         from ..policy.lint import lint_file
         try:
@@ -99,7 +147,7 @@ def run(args) -> int:
     if args.policy_command != "check":
         sys.stderr.write(
             "interlock policy: choose an action: check, lint, show, verify, doctor, "
-            "classes\n")
+            "classes, starter\n")
         return 64
     try:
         report = check_policy_file(args.file, overlays=args.overlay, trust=TrustStore())
@@ -214,6 +262,149 @@ def _unclassified_receipts(args) -> int:
     if bad:
         print("  {} line(s) did not parse".format(len(bad)))
     return 0
+
+
+def _usage(message: str) -> int:
+    sys.stderr.write("interlock policy starter: {}\n".format(message))
+    return EXIT_USAGE
+
+
+def _unusable(message: str) -> int:
+    sys.stderr.write("interlock policy starter: {}; no policy written\n".format(message))
+    return EXIT_UNUSABLE
+
+
+def _starter_inputs(args):
+    """``[(path, server), ...]`` from the ordered flags, or a usage problem."""
+    listings = []
+    for kind, value in getattr(args, "starter_inputs", None) or []:
+        if kind == "listing":
+            listings.append([value, None])
+            continue
+        if not listings:
+            return None, "--server {} names no --listing before it".format(_shown(value))
+        if listings[-1][1] is not None:
+            return None, "--listing {} has two --server names".format(_shown(listings[-1][0]))
+        if not value:
+            return None, "--server needs a non-empty name"
+        listings[-1][1] = value
+    if not listings:
+        return None, "give at least one --listing"
+    if sum(1 for path, _ in listings if path == "-") > 1:
+        return None, "--listing - (stdin) may be given once"
+    return [(path, server) for path, server in listings], None
+
+
+def _starter(args) -> int:
+    """Draft a starter policy from recorded tool listings; write it only when
+    it loads and lints clean."""
+    import os
+
+    from .. import starter as starter_lib
+    from ..policy.declarative import PolicyError, load_policy
+    from ..policy.lint import lint_document
+
+    listings, problem = _starter_inputs(args)
+    if problem is None and not args.out:
+        problem = "--out is required"
+    if problem is not None:
+        return _usage(problem)
+    if not args.force and os.path.lexists(args.out):
+        return _usage("{} exists; pass --force to overwrite it".format(args.out))
+    payloads = []
+    for path, server in listings:
+        shown = "<stdin>" if path == "-" else path
+        try:
+            if path == "-":
+                text = sys.stdin.read()
+            else:
+                with open(path, encoding="utf-8") as fh:
+                    text = fh.read()
+            payload = json.loads(text)
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+            # RecursionError: a listing nested deeper than the parser can follow.
+            return _unusable("cannot read {}: {}".format(
+                shown, "nested too deeply" if isinstance(exc, RecursionError) else exc))
+        found, _ = starter_lib.tools_in(server, payload)
+        if not found:
+            return _unusable("{} holds no usable tool".format(shown))
+        payloads.append((server, payload))
+    doc, notes = starter_lib.draft(payloads)
+    text = json.dumps(doc, indent=2, sort_keys=True) + "\n"
+    # Check the exact bytes about to be written, the way `policy check` and
+    # `policy lint` will read them.
+    written = json.loads(text)
+    try:
+        engine = load_policy(written, source="<starter>")
+    except PolicyError as exc:
+        return _unusable("the draft does not load: {}".format(exc))
+    if engine.quarantined:
+        return _unusable("the draft quarantines {}".format("; ".join(engine.quarantined)))
+    findings = lint_document(written, quarantined=engine.quarantined)
+    if findings:
+        return _unusable("the draft has lint finding(s): {}".format("; ".join(
+            "{} {}".format(finding.code, finding.rule) for finding in findings)))
+    try:
+        with open(args.out, "w" if args.force else "x", encoding="utf-8") as fh:
+            fh.write(text)
+    except FileExistsError:
+        return _usage("{} exists; pass --force to overwrite it".format(args.out))
+    except OSError as exc:
+        return _unusable("cannot write {}: {}".format(args.out, exc))
+    if args.json:
+        sys.stdout.write(json.dumps(dict(notes, out=args.out), indent=2, sort_keys=True) + "\n")
+        return EXIT_OK
+    _starter_summary(args.out, notes)
+    return EXIT_OK
+
+
+#: A name printed as it is; anything else is printed JSON-quoted, so a tool or
+#: server name from a listing cannot put a control sequence on the terminal.
+_PLAIN_NAME = re.compile(r"^[A-Za-z0-9_.:/@+-]{1,128}$")
+
+
+def _shown(value) -> str:
+    if isinstance(value, str) and _PLAIN_NAME.match(value):
+        return value
+    return json.dumps(value)
+
+
+def _starter_summary(out: str, notes) -> None:
+    print("interlock policy starter: {} tool(s) from {} server(s); wrote {} "
+          "(review it before installing)".format(notes["tools"], notes["servers"], out))
+    print("  classes: {}".format(", ".join(
+        "{} {}".format(cls, count) for cls, count in sorted(notes["classes"].items())) or "none"))
+    print("  contracts: {}".format(len(notes["contracts"])))
+    if notes["unclassified"]:
+        print("  unclassified (escalate until classified): {}".format(
+            ", ".join(_shown(name) for name in notes["unclassified"])))
+    for item in notes["unapplied_hints"]:
+        print("  built-in tool {} also hints {} (not written)".format(
+            _shown(item["tool"]), ", ".join(item["classes"])))
+    for item in notes["stripped_patterns"]:
+        print("  stripped pattern {} {}: {}".format(
+            _shown(item["tool"]), _shown(item["part"] + item["path"]),
+            json.dumps(item["pattern"])))
+    if notes["unchecked_keywords"]:
+        print("  dropped unchecked keyword(s): {}".format(", ".join(
+            "{} x{}".format(_shown(key), count)
+            for key, count in notes["unchecked_keywords"].items())))
+    for item in notes["dropped"]:
+        print("  dropped {} {}: {}".format(
+            _shown(item["tool"]), _shown(item["part"] + item["path"]), item["why"]))
+    for item in notes["skipped"]:
+        print("  skipped {}{}: {}".format(
+            item["where"], "" if item["server"] is None else " of " + _shown(item["server"]),
+            item["why"]))
+    for item in notes["duplicates"]:
+        print("  duplicate {}: kept {}, dropped {}{}".format(
+            _shown(item["tool"]), _server_label(item["kept"]), _server_label(item["dropped"]),
+            "" if item["same"] else " (different schemas or hints)"))
+    print("  next: interlock policy check {0}; interlock policy lint {0}".format(out))
+
+
+def _server_label(server) -> str:
+    return "an unnamed server" if server is None else _shown(server)
 
 
 #: Artifact refusals that mean "this host cannot materialise the artifact"
